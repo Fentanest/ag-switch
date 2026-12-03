@@ -244,7 +244,8 @@ def cmd_list(a):
         print("저장된 계정이 없습니다. 'ag-switch save 이름'으로 추가하세요.")
     for n in meta["order"]:
         acc = meta["accounts"][n]
-        print(f"{'*' if n == cur else ' '} {n:12} {acc.get('email')}  (저장 {acc.get('saved_at')})")
+        print(f"{'*' if n == cur else ' '} {n:12} {acc.get('email')}  (저장 {acc.get('saved_at')})"
+              + (f"  ⚠ 로그인 만료 ({acc['expired']} 확인) → ag-switch login {n}" if acc.get("expired") else ""))
     if not cur:
         e = live_email()
         print(f"\n현재 로그인: {e or '없음'}" + (" (저장 안 됨)" if e else ""))
@@ -274,6 +275,8 @@ def switch_to(name, yes=False, relaunch=None, dry_run=False):
     if current_name(meta) == name and not dry_run:
         print(f"이미 '{name}' 계정입니다.")
         return
+    if meta["accounts"][name].get("expired"):
+        die(f"'{name}' 계정은 로그인이 만료됐습니다. 'ag-switch login {name}'로 다시 로그인하세요.")
     procs = antigravity_procs()
     app = [p for p in procs if p[1] == "app"]
     lone = [p for p in procs if p[1] == "agy"]
@@ -415,6 +418,58 @@ def cmd_clear(a):
     print("로컬 로그인 정보를 지웠습니다(저장본은 그대로). 이제 앱이나 agy에서 다른 계정으로 로그인하세요.")
 
 
+def cmd_login(a):
+    """격리된 임시 폴더에서 agy를 실행해 NAME 계정으로 로그인하고 저장한다.
+    지금 로그인된 계정, 실제 키링, 실행 중인 agy는 건드리지 않는다.
+    새 계정 추가와 만료된 계정 다시 로그인에 모두 쓴다."""
+    name = a.name
+    meta = load_meta()
+    existing = meta["accounts"].get(name)
+    home = isolated_home()
+    try:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")}
+        env.update(HOME=home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE="1")
+        who = f"'{name}'({existing['email']})" if existing else f"새 계정 '{name}'"
+        print(f"{who} 로그인을 시작합니다. 지금 쓰는 계정과 실행 중인 agy는 그대로입니다.\n"
+              "  1. 잠시 후 agy 화면이 뜨면 안내에 따라 로그인하세요 (브라우저가 열립니다)\n"
+              "  2. 로그인이 끝나 입력창이 보이면 /exit 를 입력해 빠져나오세요\n")
+        if not a.yes and sys.stdin.isatty():
+            input("준비되면 Enter를 누르세요...")
+        subprocess.run([AGY], env=env, cwd=home)
+        try:
+            with open(iso_token_path(home)) as f:
+                token = f.read()
+        except OSError:
+            die("로그인이 완료되지 않았습니다. 다시 시도하세요.")
+        email = live_email(token)
+        if not email:
+            die("로그인 정보를 읽지 못했습니다. 다시 시도하세요.")
+        meta = load_meta()
+        if existing and existing.get("email") != email:
+            die(f"'{name}'은(는) {existing.get('email')} 계정인데 {email}(으)로 로그인했습니다. 저장하지 않았습니다.")
+        for n, acc in meta["accounts"].items():
+            if n != name and acc.get("email") == email:
+                die(f"이 계정({email})은 이미 '{n}'(으)로 저장돼 있습니다. 'ag-switch login {n}'을 쓰세요.")
+        snap = {"keyring": token, "files": {}}
+        scope = os.path.join(home, ".config/antigravity/credential-user-scope")
+        if os.path.exists(scope):
+            with open(scope, "rb") as f:
+                snap["files"][EXTRA_FILES[0]] = base64.b64encode(f.read()).decode()
+        snap_store(name, snap)
+        if name not in meta["order"]:
+            meta["order"].append(name)
+        meta["accounts"][name] = {"email": email, "saved_at": now_str()}
+        save_meta(meta)
+        print(f"\n저장했습니다: {name} ({email})")
+        if current_name(meta) == name:
+            with keyring_lock():
+                apply_snapshot(snap)
+            print("지금 쓰는 계정이라 바로 적용했습니다. 열려 있는 agy는 다시 열어야 새 로그인을 씁니다.")
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def cmd_remove(a):
     meta = load_meta()
     if a.name not in meta["accounts"]:
@@ -426,12 +481,21 @@ def cmd_remove(a):
     print(f"삭제했습니다: {a.name}")
 
 
+LAST_ERR = None   # 마지막 read_usage 실패 이유: "auth"(로그인 만료) / "other"(네트워크 등)
+
+
 def read_usage(env=None, cwd=None):
-    """[(분류, 항목, 남은%, 리셋시각(datetime|None))]. 실패하면 None."""
+    """[(분류, 항목, 남은%, 리셋시각(datetime|None))]. 실패하면 None (이유는 LAST_ERR)."""
+    global LAST_ERR
+    LAST_ERR = None
     try:
         r = subprocess.run([AGY, "usage"], capture_output=True, text=True, timeout=120,
                            env=env, cwd=cwd, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
+        LAST_ERR = "other"
+        return None
+    if "sign in" in (r.stdout + r.stderr).lower():
+        LAST_ERR = "auth"
         return None
     rows = []
     for line in r.stdout.splitlines():
@@ -446,7 +510,34 @@ def read_usage(env=None, cwd=None):
         except ValueError:
             pass
         rows.append((parts[0], parts[1], int(parts[2].rstrip("%")), reset))
+    if not rows:
+        LAST_ERR = "other"
     return rows or None
+
+
+def set_expired(name, expired):
+    """계정의 로그인 만료 여부를 기록. 상태가 바뀌었으면 True."""
+    meta = load_meta()
+    acc = meta["accounts"].get(name)
+    if acc is None or bool(acc.get("expired")) == expired:
+        return False
+    if expired:
+        acc["expired"] = now_str()
+    else:
+        acc.pop("expired", None)
+    save_meta(meta)
+    return True
+
+
+def isolated_home():
+    """격리 실행용 임시 홈 폴더 (가능하면 메모리 tmpfs, 권한 700)"""
+    base = os.environ.get("XDG_RUNTIME_DIR") or DATA_DIR
+    os.makedirs(base, exist_ok=True)
+    return tempfile.mkdtemp(prefix="ag-switch-", dir=base)
+
+
+def iso_token_path(home):
+    return os.path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token")
 
 
 def probe_usage(name):
@@ -458,16 +549,24 @@ def probe_usage(name):
     실행 중인 agy는 전혀 영향을 받지 않는다."""
     meta = load_meta()
     if current_name(meta) == name:
-        return read_usage()
+        rows = read_usage()
+    else:
+        rows = _probe_isolated(name, meta)
+    if rows is not None:
+        set_expired(name, False)
+    elif LAST_ERR == "auth":
+        set_expired(name, True)
+    return rows
+
+
+def _probe_isolated(name, meta):
     snap = snap_load(name)
     if not snap:
         return None
     email = meta["accounts"][name].get("email")
-    base = os.environ.get("XDG_RUNTIME_DIR") or DATA_DIR   # 가능하면 메모리(tmpfs)에
-    os.makedirs(base, exist_ok=True)
-    home = tempfile.mkdtemp(prefix="ag-switch-probe-", dir=base)   # 권한 700
+    home = isolated_home()
     try:
-        tok = os.path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token")
+        tok = iso_token_path(home)
         os.makedirs(os.path.dirname(tok), mode=0o700)
         fd = os.open(tok, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -493,9 +592,12 @@ def fmt_reset(r):
     return r.astimezone().strftime("%m/%d %H:%M") if r else "-"
 
 
-def print_usage(rows):
+def print_usage(rows, name=None):
     if rows is None:
-        print("  확인 실패 (로그인 만료 가능: 다시 로그인해서 save 하세요)")
+        if LAST_ERR == "auth":
+            print(f"  로그인 만료 → 'ag-switch login {name or '이름'}'로 다시 로그인하세요")
+        else:
+            print("  확인 실패 (네트워크 문제일 수 있습니다. 잠시 후 다시 시도하세요)")
         return
     for cat, lab, pct, reset in rows:
         print(f"  {cat:24} {lab:28} {pct:3d}%  리셋 {fmt_reset(reset)}")
@@ -512,7 +614,7 @@ def cmd_usage(a):
         die("저장된 계정이 없습니다.")
     for n in meta["order"]:
         print(f"{'*' if n == cur else ' '} {n} ({meta['accounts'][n].get('email')})", flush=True)
-        print_usage(probe_usage(n))
+        print_usage(probe_usage(n), n)
 
 
 def notify(title, body, action=None):
@@ -557,7 +659,7 @@ def next_available(meta, st):
     i = order.index(cur) if cur in order else -1
     for k in range(1, len(order) + 1):
         n = order[(i + k) % len(order)]
-        if n != cur and not low_until(st, n):
+        if n != cur and not low_until(st, n) and not meta["accounts"][n].get("expired"):
             return n
     return None
 
@@ -566,12 +668,16 @@ def pick_next(meta, st, is_low):
     """넘어갈 계정을 고른다. 후보의 한도를 먼저 확인해서, 부족하면 기록하고 다음 후보로."""
     tried = set()
     while True:
+        meta = load_meta()   # 확인 중 '로그인 만료'로 표시된 계정을 반영
         n = next_available(meta, st)
         if not n or n in tried:
             return None
         tried.add(n)
         rows = probe_usage(n)
         st.setdefault("probed", {})[n] = datetime.now(timezone.utc).isoformat()
+        if rows is None and LAST_ERR == "auth":
+            print(f"[{now_str()}] {n}: 로그인 만료라 건너뜀", flush=True)
+            continue
         still = is_low(rows) if rows is not None else []
         if not still:
             return n          # 확인 결과 넉넉하거나, 확인할 수 없으면(None) 일단 후보로
@@ -579,6 +685,35 @@ def pick_next(meta, st, is_low):
             [r for *_, r in still if r],
             default=datetime.now(timezone.utc) + timedelta(hours=5)).isoformat()
         print(f"[{now_str()}] {n}: 전환 전 확인 결과 한도 부족이라 건너뜀", flush=True)
+
+
+def keepalive(meta, st, hours, cur):
+    """하루(기본) 한 번 모든 저장 계정을 격리 실행으로 확인한다.
+    - 쓰는 동안 토큰이 갱신돼 '오래 안 써서 만료'를 막는다
+    - 로그인이 풀린 계정을 미리 발견해 알린다"""
+    if not hours:
+        return
+    now = datetime.now(timezone.utc)
+    alive = st.setdefault("alive", {})
+    for n in meta["order"]:
+        if n == cur:
+            continue
+        last = alive.get(n)
+        if last and datetime.fromisoformat(last) > now - timedelta(hours=hours):
+            continue
+        rows = probe_usage(n)
+        if rows is None and LAST_ERR != "auth":
+            continue   # 네트워크 문제 등: 다음 회차에 다시
+        alive[n] = now.isoformat()
+        if rows is None:
+            if st.setdefault("expired_notified", {}).get(n) != meta["accounts"][n].get("email"):
+                st["expired_notified"][n] = meta["accounts"][n].get("email")
+                notify(f"ag-switch: {n} 로그인 만료",
+                       f"로테이션에서 뺐습니다. 'ag-switch login {n}'로 다시 로그인하세요.")
+            print(f"[{now_str()}] {n}: 로그인 만료 (로테이션에서 제외)", flush=True)
+        else:
+            st.get("expired_notified", {}).pop(n, None)
+    save_state(st)
 
 
 def cmd_watch(a):
@@ -596,11 +731,25 @@ def cmd_watch(a):
             cur = current_name(meta)
             is_low = lambda rows: [r for r in rows if r[2] <= a.threshold
                                    and (not only or any(o in r[0].lower() for o in only))]
-            cur_rows = read_usage()
-            if cur_rows is None:
-                raise RuntimeError("현재 계정 한도 확인 실패 (네트워크 또는 로그인 문제)")
-            low = is_low(cur_rows)
             st = load_state()
+            keepalive(meta, st, a.keepalive, cur)
+            cur_rows = probe_usage(cur) if cur else read_usage()
+            if cur_rows is None and LAST_ERR == "auth" and cur:
+                # 현재 계정 로그인이 풀림 → 알림 후 다음 계정으로
+                meta = load_meta()
+                nxt = pick_next(meta, st, is_low) if len(meta["order"]) >= 2 else None
+                save_state(st)
+                notify(f"ag-switch: {cur} 로그인 만료",
+                       f"'ag-switch login {cur}'로 다시 로그인하세요."
+                       + (f"\n{nxt}(으)로 자동 전환합니다." if nxt and a.auto else ""))
+                print(f"[{now_str()}] {cur}: 로그인 만료", flush=True)
+                if nxt and a.auto:
+                    switch_to(nxt, yes=True)
+                time.sleep(a.interval * 60)
+                continue
+            if cur_rows is None:
+                raise RuntimeError("현재 계정 한도 확인 실패 (네트워크 문제일 수 있음)")
+            low = is_low(cur_rows)
             # 한도 부족으로 빠진 계정을 주기적으로 다시 확인 (예정보다 일찍 풀리는 경우)
             for n in list(st.get("low", {})):
                 if n == cur or n not in meta["accounts"]:
@@ -667,6 +816,8 @@ def main():
     s = sp.add_parser("_follow"); s.add_argument("name"); s.set_defaults(f=cmd_follow)
     s = sp.add_parser("clear"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_clear)
     s = sp.add_parser("remove"); s.add_argument("name"); s.set_defaults(f=cmd_remove)
+    s = sp.add_parser("login", help="격리된 환경에서 계정 로그인(추가/다시 로그인)")
+    s.add_argument("name"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_login)
     s = sp.add_parser("usage"); s.add_argument("--all", action="store_true", help="저장된 계정 전부 확인")
     s.set_defaults(f=cmd_usage)
     s = sp.add_parser("watch")
@@ -676,6 +827,8 @@ def main():
                    help="감시할 분류 (기본: Gemini). 예: --only Claude. 여러 번 지정 가능")
     s.add_argument("--all-models", action="store_true", help="분류 상관없이 어느 한도든 부족하면 전환")
     s.add_argument("--recheck", type=int, default=30, help="한도 부족 계정을 다시 확인하는 간격(분), 기본 30")
+    s.add_argument("--keepalive", type=int, default=24,
+                   help="모든 계정을 확인해 로그인을 유지하는 간격(시간), 기본 24. 0이면 끔")
     s.add_argument("--ask", dest="auto", action="store_false",
                    help="바로 전환하지 않고 알림의 버튼을 눌러야 전환 (기본: 자동 전환)")
     s.set_defaults(f=cmd_watch)
