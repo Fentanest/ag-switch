@@ -249,6 +249,9 @@ def cmd_list(a):
     if not cur:
         e = live_email()
         print(f"\n현재 로그인: {e or '없음'}" + (" (저장 안 됨)" if e else ""))
+    h = load_hold()
+    if h and h["account"] == cur:
+        print(f"\n📌 {cur} 고정 중: {fmt_reset(datetime.fromisoformat(h['until']))}까지 자동 전환 안 함 (해제: ag-switch resume)")
 
 
 def paseo_ag_agents():
@@ -274,7 +277,7 @@ def switch_to(name, yes=False, relaunch=None, dry_run=False):
         die(f"키링에서 '{name}' 저장본을 찾지 못했습니다. 다시 로그인해서 save 하세요.")
     if current_name(meta) == name and not dry_run:
         print(f"이미 '{name}' 계정입니다.")
-        return
+        return True
     if meta["accounts"][name].get("expired"):
         die(f"'{name}' 계정은 로그인이 만료됐습니다. 'ag-switch login {name}'로 다시 로그인하세요.")
     procs = antigravity_procs()
@@ -294,11 +297,11 @@ def switch_to(name, yes=False, relaunch=None, dry_run=False):
         print(f"  · Paseo 에이전트: 대화 유지, 프로세스만 재시작 (대기 중 {len(idle)}개 즉시"
               + (f", 작업 중 {len(busy)}개는 작업이 끝나면" if busy else "") + ")")
     if dry_run:
-        return
+        return False
     if app and not yes:
         if not sys.stdin.isatty() or input("진행할까요? [y/N] ").strip().lower() != "y":
             print("취소했습니다.")
-            return
+            return False
     left = stop_procs(app)
     if left:
         die(f"데스크톱 앱이 종료되지 않아 전환을 중단합니다: {[p[0] for p in left]}")
@@ -320,6 +323,7 @@ def switch_to(name, yes=False, relaunch=None, dry_run=False):
     if relaunch if relaunch is not None else bool(app):
         spawn_detached([APP])
         print("데스크톱 앱을 다시 실행했습니다.")
+    return True
 
 
 def cmd_follow(a):
@@ -377,8 +381,43 @@ def next_name(meta):
     return order[(i + 1) % len(order)]
 
 
+HOLD = os.path.join(DATA_DIR, "hold.json")
+
+
+def load_hold():
+    """수동 고정 상태 {"account", "until"} (만료됐거나 없으면 None)"""
+    try:
+        with open(HOLD) as f:
+            h = json.load(f)
+        if datetime.fromisoformat(h["until"]) > datetime.now(timezone.utc):
+            return h
+    except Exception:
+        pass
+    return None
+
+
+def set_hold(name, hours):
+    if hours <= 0:
+        clear_hold()
+        return
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    until = datetime.now(timezone.utc) + timedelta(hours=hours)
+    with open(HOLD, "w") as f:
+        json.dump({"account": name, "until": until.isoformat()}, f)
+    print(f"📌 {name} 고정: {fmt_reset(until)}까지 자동 전환하지 않습니다 (해제: ag-switch resume)")
+
+
+def clear_hold():
+    try:
+        os.remove(HOLD)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def cmd_use(a):
-    switch_to(a.name, a.yes, dry_run=a.dry_run)
+    if switch_to(a.name, a.yes, dry_run=a.dry_run):
+        set_hold(a.name, a.hold)
 
 
 def cmd_next(a):
@@ -388,7 +427,19 @@ def cmd_next(a):
     if not n:
         n = next_name(meta)
         print(f"참고: 모든 계정이 한도 부족으로 기록돼 있어 순서대로 '{n}'(으)로 넘어갑니다.")
-    switch_to(n, a.yes, dry_run=a.dry_run)
+    if switch_to(n, a.yes, dry_run=a.dry_run):
+        set_hold(n, a.hold)
+
+
+def cmd_hold(a):
+    cur = current_name(load_meta())
+    if not cur:
+        die("지금 저장된 계정으로 로그인돼 있지 않습니다.")
+    set_hold(cur, a.hours)
+
+
+def cmd_resume(a):
+    print("고정을 풀었습니다. 다시 자동 전환합니다." if clear_hold() else "고정된 계정이 없습니다.")
 
 
 def cmd_clear(a):
@@ -733,6 +784,15 @@ def cmd_watch(a):
                                    and (not only or any(o in r[0].lower() for o in only))]
             st = load_state()
             keepalive(meta, st, a.keepalive, cur)
+            h = load_hold()
+            if h and h["account"] == cur:
+                if st.get("hold_logged") != h["until"]:
+                    st["hold_logged"] = h["until"]
+                    save_state(st)
+                    print(f"[{now_str()}] {cur} 수동 고정 중 ({fmt_reset(datetime.fromisoformat(h['until']))}까지), 자동 전환 쉼",
+                          flush=True)
+                time.sleep(a.interval * 60)
+                continue
             cur_rows = probe_usage(cur) if cur else read_usage()
             if cur_rows is None and LAST_ERR == "auth" and cur:
                 # 현재 계정 로그인이 풀림 → 알림 후 다음 계정으로
@@ -811,8 +871,15 @@ def main():
     s = sp.add_parser("list"); s.set_defaults(f=cmd_list)
     s = sp.add_parser("use"); s.add_argument("name"); s.add_argument("-y", "--yes", action="store_true")
     s.add_argument("--dry-run", action="store_true", help="실제로 바꾸지 않고 할 일만 보여줌"); s.set_defaults(f=cmd_use)
+    s.add_argument("--hold", type=float, default=5, metavar="시간",
+                   help="전환한 계정을 이 시간 동안 고정(자동 전환 안 함). 기본 5, 0이면 고정 안 함")
     s = sp.add_parser("next"); s.add_argument("-y", "--yes", action="store_true")
     s.add_argument("--dry-run", action="store_true", help="실제로 바꾸지 않고 할 일만 보여줌"); s.set_defaults(f=cmd_next)
+    s.add_argument("--hold", type=float, default=5, metavar="시간",
+                   help="전환한 계정을 이 시간 동안 고정(자동 전환 안 함). 기본 5, 0이면 고정 안 함")
+    s = sp.add_parser("hold", help="지금 계정을 고정(자동 전환 멈춤)")
+    s.add_argument("hours", type=float, nargs="?", default=5, help="고정할 시간, 기본 5"); s.set_defaults(f=cmd_hold)
+    s = sp.add_parser("resume", help="고정 해제"); s.set_defaults(f=cmd_resume)
     s = sp.add_parser("_follow"); s.add_argument("name"); s.set_defaults(f=cmd_follow)
     s = sp.add_parser("clear"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_clear)
     s = sp.add_parser("remove"); s.add_argument("name"); s.set_defaults(f=cmd_remove)

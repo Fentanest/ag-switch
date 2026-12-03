@@ -187,7 +187,7 @@ ag-switch save 폴드1
 
 ```bash
 ag-switch next              # 저장 순서상 다음 계정으로 (한도 부족으로 기록된 계정은 건너뜀)
-ag-switch use 폴드1          # 특정 계정으로
+ag-switch use 폴드1          # 특정 계정으로 (직접 바꾸면 5시간 고정, 아래 참고)
 ag-switch next --dry-run    # 실제로 바꾸지 않고 무엇을 할지만 보기
 ```
 
@@ -199,6 +199,29 @@ ag-switch next --dry-run    # 실제로 바꾸지 않고 무엇을 할지만 보
   · 터미널에서 직접 띄운 agy 1개: 그대로 둠. 이전 계정으로 계속 돌기 때문에, 끝내고 'agy -c'로 다시 열면 새 계정으로 이어집니다
   · Paseo 에이전트: 대화 유지, 프로세스만 재시작 (대기 중 3개 즉시, 작업 중 7개는 작업이 끝나면)
 ```
+
+### 직접 바꾼 계정은 고정됩니다
+
+`use`나 `next`로 **직접** 바꾸면 그 계정을 **5시간 동안 고정**합니다. 그동안은 자동 감시가 다른 계정으로 바꾸지 않습니다.
+
+예를 들어 Gemini는 바닥났지만 Claude는 남은 계정으로 바꿔 Claude를 쓰는 경우, 고정이 없으면 감시가
+"Gemini 한도 부족"으로 보고 Gemini가 남은 다른 계정으로 바꿔 버립니다.
+
+```bash
+ag-switch use 폴드2               # 바꾸고 5시간 고정
+ag-switch use 폴드2 --hold 24     # 24시간 고정
+ag-switch use 폴드2 --hold 0      # 고정하지 않음 (감시가 알아서 판단)
+ag-switch hold 3                  # 지금 계정을 3시간 고정
+ag-switch resume                  # 고정 풀기 (바로 자동 전환 재개)
+```
+
+```
+📌 폴드2 고정 중: 12/04 03:10까지 자동 전환 안 함 (해제: ag-switch resume)
+```
+
+- 고정 상태는 `ag-switch list` 맨 아래에 표시됩니다.
+- 고정 중에도 하루 한 번 계정 깨우기와 로그인 만료 확인은 계속합니다.
+- 고정 시간이 지나면 저절로 풀리고 감시가 다시 판단합니다.
 
 ### 전환할 때 실행 중인 프로그램은 어떻게 되나요?
 
@@ -337,8 +360,10 @@ systemctl --user restart ag-switch-watch
 | `ag-switch list` | 저장된 계정 목록 (`*` = 지금 로그인된 계정) |
 | `ag-switch usage` | 지금 계정의 남은 한도와 리셋 시각 |
 | `ag-switch usage --all` | 저장한 계정 전부의 남은 한도 |
-| `ag-switch next` | 다음 계정으로 전환 (한도 부족 기록이 있는 계정은 건너뜀) |
-| `ag-switch use 이름` | 특정 계정으로 전환 |
+| `ag-switch next` | 다음 계정으로 전환 (한도 부족 기록이 있는 계정은 건너뜀, `use`처럼 고정) |
+| `ag-switch hold [시간]` | 지금 계정을 고정해 자동 전환 멈춤 (기본 5시간) |
+| `ag-switch resume` | 고정 풀기 |
+| `ag-switch use 이름` | 특정 계정으로 전환 (5시간 고정, `--hold 시간`으로 조절, `--hold 0`은 고정 안 함) |
 | `ag-switch next --dry-run` / `use 이름 --dry-run` | 바꾸지 않고 할 일만 보기 |
 | `ag-switch login 이름` | 격리 환경에서 그 계정으로 로그인해 저장 (새 계정 추가 / 만료된 계정 다시 로그인) |
 | `ag-switch save 이름` | 지금 로그인된 계정을 저장 (같은 이름이면 갱신) |
