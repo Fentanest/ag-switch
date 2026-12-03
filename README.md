@@ -334,7 +334,6 @@ systemctl --user restart ag-switch-watch
 - **저장해 둔 계정으로 바꿨는데 로그인하라고 나옴**: 그 계정의 로그인이 서버에서 만료된 것입니다.
   다시 로그인한 뒤 `ag-switch save 이름`으로 덮어쓰세요.
 - **`usage --all`에서 "확인 실패"**: 위와 같은 경우가 많습니다. 그 계정으로 전환해서 다시 로그인하고 `save` 하세요.
-- **`usage --all`에서 "(건너뜀)"**: 지금 저장된 계정으로 로그인돼 있지 않은 상태입니다. `ag-switch list`로 확인하세요.
 - **감시가 전환을 안 함**: `journalctl --user -u ag-switch-watch -n 50`으로 기록을 보세요.
   기본값은 Gemini 한도만 봅니다.
 - **`agy`나 앱이 다른 경로에 설치됨**: 환경변수 `AG_SWITCH_AGY`, `AG_SWITCH_APP`, `AG_SWITCH_PASEO`로
