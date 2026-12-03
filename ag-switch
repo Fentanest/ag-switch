@@ -14,7 +14,7 @@
   ag-switch usage         현재 계정 남은 한도 (agy usage)
   ag-switch watch         주기적으로 한도 확인, 임계값 이하이면 알림(+전환 버튼)
 """
-import argparse, base64, json, os, shutil, signal, subprocess, sys, time
+import argparse, base64, contextlib, fcntl, json, os, shutil, signal, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 
 import gi
@@ -63,6 +63,18 @@ def save_meta(m):
     with open(tmp, "w") as f:
         json.dump(m, f, ensure_ascii=False, indent=2)
     os.replace(tmp, META)
+
+
+# ---------- 잠금: 키링 로그인 항목을 바꾸는 작업은 한 번에 하나만 ----------
+@contextlib.contextmanager
+def keyring_lock():
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    with open(os.path.join(DATA_DIR, ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 # ---------- 키링 ----------
@@ -259,31 +271,37 @@ def switch_to(name, yes=False, relaunch=None, dry_run=False):
     if app:
         print("  · 데스크톱 앱: 종료 후 다시 실행")
     if lone:
-        print(f"  · Paseo 밖에서 직접 띄운 agy {len(lone)}개: 종료 ('agy -c'로 대화 이어가기 가능)")
+        print(f"  · 터미널에서 직접 띄운 agy {len(lone)}개: 그대로 둠. 이전 계정으로 계속 돌기 때문에,"
+              " 끝내고 'agy -c'로 다시 열면 새 계정으로 이어집니다")
     if agents:
         print(f"  · Paseo 에이전트: 대화 유지, 프로세스만 재시작 (대기 중 {len(idle)}개 즉시"
               + (f", 작업 중 {len(busy)}개는 작업이 끝나면" if busy else "") + ")")
     if dry_run:
         return
-    if (app or lone) and not yes:
+    if app and not yes:
         if not sys.stdin.isatty() or input("진행할까요? [y/N] ").strip().lower() != "y":
             print("취소했습니다.")
             return
-    left = stop_procs(app + lone)
+    left = stop_procs(app)
     if left:
-        die(f"종료되지 않은 프로세스가 있어 전환을 중단합니다: {[p[0] for p in left]}")
-    resave_current(meta)
-    apply_snapshot(snap)
-    meta["last_switch"] = {"to": name, "at": now_str()}
-    save_meta(meta)
+        die(f"데스크톱 앱이 종료되지 않아 전환을 중단합니다: {[p[0] for p in left]}")
+    old_agy = [p[0] for p in antigravity_procs() if p[1] in ("agy", "paseo-agy")]
+    with keyring_lock():
+        resave_current(meta)
+        apply_snapshot(snap)
+        meta["last_switch"] = {"to": name, "at": now_str(), "old_pids": old_agy}
+        save_meta(meta)
     print(f"전환 완료 → {name} ({meta['accounts'][name]['email']})")
-    if any(p[1] == "paseo-agy" for p in antigravity_procs()) or agents:
-        # Paseo 에이전트 재시작 + 이전 프로세스가 키링을 되돌리지 않게 지키는 작업을 백그라운드로
+    if lone:
+        notify(f"ag-switch: {name}(으)로 전환됨",
+               f"터미널의 agy {len(lone)}개는 아직 이전 계정입니다. 끝내고 'agy -c'로 다시 열면 새 계정으로 이어집니다.")
+    if old_agy or agents:
+        # Paseo 에이전트 재시작 + 이전 계정 프로세스가 키링을 되돌리지 않게 지키는 작업을 백그라운드로
         os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
         with open(FOLLOW_LOG, "a") as log:
             subprocess.Popen([sys.executable, os.path.realpath(__file__), "_follow", name],
                              stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
-        print(f"Paseo 에이전트 재시작은 백그라운드에서 진행합니다 (로그: {FOLLOW_LOG})")
+        print(f"남은 작업(Paseo 재시작, 키링 지키기)은 백그라운드에서 진행합니다 (로그: {FOLLOW_LOG})")
     if relaunch if relaunch is not None else bool(app):
         subprocess.Popen([APP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
@@ -291,23 +309,31 @@ def switch_to(name, yes=False, relaunch=None, dry_run=False):
 
 
 def cmd_follow(a):
-    """전환 직후 백그라운드 작업: Paseo 에이전트를 쉬는 순간 재시작하고,
-    아직 남은 이전 계정 프로세스가 키링을 되돌리면 다시 고친다."""
+    """전환 직후 백그라운드 작업.
+    - Paseo 에이전트: 쉬는 순간 'paseo agent reload'로 재시작 (대화 유지, 새 계정으로)
+    - 전환 전부터 돌던 agy가 남아 있는 동안: 이전 계정 토큰을 키링에 되돌려 쓰면 다시 고침"""
     name = a.name
     snap = snap_load(name)
     target = live_email(snap["keyring"]) if snap else None
     log = lambda m: print(f"[{now_str()}] {m}", flush=True)
     log(f"시작: {name} ({target})")
     pending = {aid: nm for aid, _, nm in paseo_ag_agents()}
-    deadline = time.time() + 12 * 3600
+    old_pids = load_meta().get("last_switch", {}).get("old_pids", [])
+    deadline = time.time() + 48 * 3600
     while time.time() < deadline:
         meta = load_meta()
         if meta.get("last_switch", {}).get("to") != name:
             log("다른 계정으로 다시 전환돼서 종료")
             return
-        if target and live_email() != target:
-            apply_snapshot(snap)
-            log("이전 계정 프로세스가 키링을 되돌려서 다시 적용")
+        saved = {acc.get("email") for acc in meta["accounts"].values()}
+        with keyring_lock():
+            e = live_email()
+            if e not in saved:
+                log("사용자가 로그인을 지웠거나 다른 계정으로 직접 로그인해서 종료")
+                return
+            if e != target:
+                apply_snapshot(snap)
+                log(f"이전 계정 프로세스가 키링을 되돌려서 다시 적용 ({e} → {target})")
         status = {aid: st for aid, st, _ in paseo_ag_agents()}
         for aid in list(pending):
             st = status.get(aid)
@@ -320,13 +346,12 @@ def cmd_follow(a):
             else:
                 log(f"건너뜀(종료/보관됨): {pending[aid]}")
             del pending[aid]
-        if not pending:
-            if target and live_email() != target:
-                apply_snapshot(snap)
-            log("완료: 모든 Paseo 에이전트가 새 계정으로 재시작됨")
+        alive = [p for p in old_pids if os.path.exists(f"/proc/{p}")]
+        if not pending and not alive:
+            log("완료: 이전 계정으로 돌던 agy가 모두 정리됨")
             return
         time.sleep(15)
-    log(f"시간 초과: 아직 작업 중인 에이전트 {list(pending.values())}")
+    log(f"시간 초과: 남은 에이전트 {list(pending.values())}, 남은 이전 프로세스 {len(alive)}개")
 
 
 def next_name(meta):
@@ -409,15 +434,69 @@ def read_usage():
     return rows
 
 
+def probe_usage(name):
+    """저장된 계정 NAME의 한도를 확인. 현재 계정이 아니면 키링을 몇 초간 그 계정으로
+    바꿔 'agy usage'를 실행하고 원래대로 되돌린다. 확인할 수 없으면 None.
+
+    안전장치: 지금 '저장된 계정'으로 로그인돼 있을 때만 바꿔 끼운다. 로그인 정보가
+    비었거나 저장 안 된 계정이면(새 계정을 로그인하는 중일 수 있음) 건드리지 않는다."""
+    meta = load_meta()
+    cur = current_name(meta)
+    if cur == name:
+        return read_usage()
+    if not cur:
+        return None
+    snap = snap_load(name)
+    if not snap:
+        return None
+    email = meta["accounts"][name].get("email")
+    with keyring_lock():
+        orig = snapshot_current()
+        if current_name(meta, live_email(orig["keyring"]) if orig else None) != cur:
+            return None
+        rows = None
+        try:
+            apply_snapshot(snap)
+            rows = read_usage() if live_email() == email else None
+        finally:
+            after = snapshot_current()
+            if after and live_email(after["keyring"]) == email:
+                snap_store(name, after)      # 확인하면서 갱신된 토큰을 저장본에 반영
+                apply_snapshot(orig)         # 원래 계정으로 되돌림
+            # 그 사이 다른 프로그램이 로그인 항목을 바꿨으면 그대로 둔다
+    return rows
+
+
 def fmt_reset(r):
     return r.astimezone().strftime("%m/%d %H:%M") if r else "-"
 
 
+def print_usage(rows):
+    if rows is None:
+        print("  확인 실패 (로그인 만료 가능: 다시 로그인해서 save 하세요)")
+        return
+    for cat, lab, pct, reset in rows:
+        print(f"  {cat:24} {lab:28} {pct:3d}%  리셋 {fmt_reset(reset)}")
+
+
 def cmd_usage(a):
     meta = load_meta()
-    print(f"계정: {current_name(meta) or '(저장 안 됨)'} ({live_email()})")
-    for cat, lab, pct, reset in read_usage():
-        print(f"  {cat:24} {lab:28} {pct:3d}%  리셋 {fmt_reset(reset)}")
+    cur = current_name(meta)
+    if not a.all:
+        print(f"계정: {cur or '(저장 안 됨)'} ({live_email()})")
+        print_usage(read_usage())
+        return
+    if not meta["order"]:
+        die("저장된 계정이 없습니다.")
+    if not cur:
+        print("참고: 지금 저장된 계정으로 로그인돼 있지 않아 다른 계정은 확인하지 않습니다.\n")
+    for n in meta["order"]:
+        print(f"{'*' if n == cur else ' '} {n} ({meta['accounts'][n].get('email')})")
+        rows = probe_usage(n)
+        if rows is None and not cur:
+            print("  (건너뜀)")
+        else:
+            print_usage(rows)
 
 
 def notify(title, body, action=None):
@@ -476,9 +555,32 @@ def cmd_watch(a):
         try:
             meta = load_meta()
             cur = current_name(meta)
-            low = [r for r in read_usage() if r[2] <= a.threshold
-                   and (not only or any(o in r[0].lower() for o in only))]
+            is_low = lambda rows: [r for r in rows if r[2] <= a.threshold
+                                   and (not only or any(o in r[0].lower() for o in only))]
+            low = is_low(read_usage())
             st = load_state()
+            # 한도 부족으로 빠진 계정을 주기적으로 다시 확인 (예정보다 일찍 풀리는 경우)
+            for n in list(st.get("low", {})):
+                if n == cur or n not in meta["accounts"]:
+                    continue
+                if not low_until(st, n):
+                    st["low"].pop(n)
+                    continue
+                last = st.setdefault("probed", {}).get(n)
+                if last and datetime.fromisoformat(last) > datetime.now(timezone.utc) - timedelta(minutes=a.recheck):
+                    continue
+                rows = probe_usage(n)
+                st["probed"][n] = datetime.now(timezone.utc).isoformat()
+                if rows is None:
+                    continue
+                still = is_low(rows)
+                if not still:
+                    st["low"].pop(n)
+                    print(f"[{now_str()}] {n}: 한도가 풀려서 다시 로테이션에 넣음", flush=True)
+                else:
+                    st["low"][n] = max([r for *_, r in still if r], default=low_until(st, n)).isoformat()
+            if not low and cur:
+                st.get("low", {}).pop(cur, None)
             if low and cur:
                 # 이 계정은 부족한 한도가 모두 리셋될 때까지 건너뜀 (리셋 시각을 모르면 5시간)
                 resets = [r for *_, r in low if r] or [datetime.now(timezone.utc).replace(microsecond=0)
@@ -522,11 +624,13 @@ def main():
     s = sp.add_parser("_follow"); s.add_argument("name"); s.set_defaults(f=cmd_follow)
     s = sp.add_parser("clear"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_clear)
     s = sp.add_parser("remove"); s.add_argument("name"); s.set_defaults(f=cmd_remove)
-    s = sp.add_parser("usage"); s.set_defaults(f=cmd_usage)
+    s = sp.add_parser("usage"); s.add_argument("--all", action="store_true", help="저장된 계정 전부 확인")
+    s.set_defaults(f=cmd_usage)
     s = sp.add_parser("watch")
     s.add_argument("--interval", type=int, default=10, help="확인 간격(분), 기본 10")
     s.add_argument("--threshold", type=int, default=5, help="이 %% 이하이면 알림, 기본 5")
     s.add_argument("--only", action="append", help="감시할 분류 (예: --only Claude). 여러 번 지정 가능")
+    s.add_argument("--recheck", type=int, default=30, help="한도 부족 계정을 다시 확인하는 간격(분), 기본 30")
     s.add_argument("--ask", dest="auto", action="store_false",
                    help="바로 전환하지 않고 알림의 버튼을 눌러야 전환 (기본: 자동 전환)")
     s.set_defaults(f=cmd_watch)
