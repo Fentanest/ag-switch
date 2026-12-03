@@ -15,7 +15,7 @@
   ag-switch watch         주기적으로 한도 확인, 임계값 이하이면 알림(+전환 버튼)
 """
 import argparse, base64, json, os, shutil, signal, subprocess, sys, time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import gi
 gi.require_version("Secret", "1")
@@ -343,7 +343,13 @@ def cmd_use(a):
 
 
 def cmd_next(a):
-    switch_to(next_name(load_meta()), a.yes, dry_run=a.dry_run)
+    meta = load_meta()
+    st = load_state()
+    n = next_available(meta, st) if len(meta["order"]) >= 2 else None
+    if not n:
+        n = next_name(meta)
+        print(f"참고: 모든 계정이 한도 부족으로 기록돼 있어 순서대로 '{n}'(으)로 넘어갑니다.")
+    switch_to(n, a.yes, dry_run=a.dry_run)
 
 
 def cmd_clear(a):
@@ -426,40 +432,81 @@ def notify(title, body, action=None):
     return False
 
 
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    with open(STATE, "w") as f:
+        json.dump(st, f, ensure_ascii=False, indent=2)
+
+
+def low_until(st, name):
+    """한도 부족으로 기록된 계정이 다시 쓸 수 있게 되는 시각 (없으면 None)"""
+    v = st.get("low", {}).get(name)
+    if not v:
+        return None
+    t = datetime.fromisoformat(v)
+    return t if t > datetime.now(timezone.utc) else None
+
+
+def next_available(meta, st):
+    """현재 다음 순서부터, 한도 부족으로 기록되지 않은 계정. 없으면 None"""
+    order = meta["order"]
+    cur = current_name(meta)
+    i = order.index(cur) if cur in order else -1
+    for k in range(1, len(order) + 1):
+        n = order[(i + k) % len(order)]
+        if n != cur and not low_until(st, n):
+            return n
+    return None
+
+
 def cmd_watch(a):
     only = [s.lower() for s in (a.only or [])]
-    print(f"한도 감시 시작: {a.interval}분마다, 남은 한도 {a.threshold}% 이하이면 알림"
-          + (f" (대상: {', '.join(a.only)})" if only else "") + ". 끄려면 Ctrl+C")
+    print(f"한도 감시 시작: {a.interval}분마다, 남은 한도 {a.threshold}% 이하이면 "
+          + ("자동 전환" if a.auto else "알림")
+          + (f" (대상: {', '.join(a.only)})" if only else "") + ". 끄려면 Ctrl+C", flush=True)
     while True:
         try:
             meta = load_meta()
             cur = current_name(meta)
             low = [r for r in read_usage() if r[2] <= a.threshold
                    and (not only or any(o in r[0].lower() for o in only))]
-            try:
-                with open(STATE) as f:
-                    st = json.load(f)
-            except Exception:
-                st = {}
+            st = load_state()
+            if low and cur:
+                # 이 계정은 부족한 한도가 모두 리셋될 때까지 건너뜀 (리셋 시각을 모르면 5시간)
+                resets = [r for *_, r in low if r] or [datetime.now(timezone.utc).replace(microsecond=0)
+                                                       + timedelta(hours=5)]
+                st.setdefault("low", {})[cur] = max(resets).isoformat()
             key = f"{cur}|" + "|".join(f"{c}/{l}/{fmt_reset(r)}" for c, l, _, r in low)
-            if low and st.get("notified") != key:
+            first = low and st.get("notified") != key   # 같은 상황은 한 번만 알림
+            if first:
                 st["notified"] = key
-                os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
-                with open(STATE, "w") as f:
-                    json.dump(st, f)
+            save_state(st)
+            if low:
                 body = "\n".join(f"{c} · {l}: {p}% (리셋 {fmt_reset(r)})" for c, l, p, r in low)
-                nxt = next_name(meta) if len(meta["order"]) >= 2 else None
-                if nxt and a.auto:
+                nxt = next_available(meta, st) if len(meta["order"]) >= 2 else None
+                if nxt and a.auto and cur:   # 저장 안 된 계정에서는 자동 전환 안 함(로그인 유실 방지)
+                    # 다른 계정이 리셋돼서 쓸 수 있게 되면 알림을 이미 보냈어도 전환
                     notify(f"ag-switch: {cur} 한도 부족 → {nxt}(으)로 자동 전환", body)
+                    print(f"[{now_str()}] 자동 전환 {cur} → {nxt}", flush=True)
                     switch_to(nxt, yes=True)
-                elif nxt:
-                    body += f"\n\n전환하면 실행 중인 앱과 agy가 종료됩니다."
+                elif nxt and first:
                     if notify(f"ag-switch: {cur or '현재 계정'} 한도 부족", body, f"{nxt}(으)로 전환"):
                         switch_to(nxt, yes=True)
-                else:
-                    notify(f"ag-switch: 한도 부족", body)
-        except Exception as e:
-            print(f"[{now_str()}] 확인 실패: {e}", file=sys.stderr)
+                elif not nxt and first:
+                    soon = min([t for t in (low_until(st, n) for n in meta["order"]) if t], default=None)
+                    notify("ag-switch: 쓸 수 있는 계정이 없습니다",
+                           body + (f"\n\n가장 빠른 리셋: {fmt_reset(soon)}" if soon else ""))
+                    print(f"[{now_str()}] 모든 계정 한도 부족, 전환 안 함", flush=True)
+        except (Exception, SystemExit) as e:   # 전환 실패해도 감시는 계속
+            print(f"[{now_str()}] 확인/전환 실패: {e}", file=sys.stderr, flush=True)
         time.sleep(a.interval * 60)
 
 
@@ -480,7 +527,8 @@ def main():
     s.add_argument("--interval", type=int, default=10, help="확인 간격(분), 기본 10")
     s.add_argument("--threshold", type=int, default=5, help="이 %% 이하이면 알림, 기본 5")
     s.add_argument("--only", action="append", help="감시할 분류 (예: --only Claude). 여러 번 지정 가능")
-    s.add_argument("--auto", action="store_true", help="알림 버튼 없이 바로 전환")
+    s.add_argument("--ask", dest="auto", action="store_false",
+                   help="바로 전환하지 않고 알림의 버튼을 눌러야 전환 (기본: 자동 전환)")
     s.set_defaults(f=cmd_watch)
     a = p.parse_args()
     a.f(a)
