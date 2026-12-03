@@ -32,6 +32,12 @@ APP_DIR = os.path.dirname(APP) + "/"
 PASEO = os.environ.get("AG_SWITCH_PASEO") or shutil.which("paseo") or os.path.join(HOME, ".local/bin/paseo")
 FOLLOW_LOG = os.path.join(DATA_DIR, "follow.log")
 EXTRA_FILES = [os.path.join(HOME, ".config/antigravity/credential-user-scope")]
+# agy는 키링 저장이 5초를 넘기면 이 파일을 만들고 1시간 동안 키링을 읽지 않는다(→ "로그인하세요").
+KEYRING_MARKER = os.path.join(HOME, ".gemini/antigravity-cli/cache/antigravity-keyring-unavailable")
+GUARD_PATH_UNIT = "ag-switch-keyring-guard.path"
+GUARD_UNITS = [GUARD_PATH_UNIT, "ag-switch-keyring-guard.service"]
+UNIT_SRC = os.path.join(os.path.dirname(os.path.realpath(__file__)), "systemd")
+UNIT_DST = os.path.join(HOME, ".config/systemd/user")
 
 LIVE_SCHEMA = Secret.Schema.new(
     "org.freedesktop.Secret.Generic", Secret.SchemaFlags.NONE,
@@ -449,6 +455,9 @@ def cmd_status(a):
     act = subprocess.run(["systemctl", "--user", "is-active", "ag-switch-watch"],
                          capture_output=True, text=True).stdout.strip()
     print(f"\n자동 감시: {'켜짐' if act == 'active' else '꺼짐 (켜기: systemctl --user enable --now ag-switch-watch)'}")
+    print(f"키링 지연 대비(guard): {'켜짐' if guard_active() else '꺼짐 (켜기: ag-switch guard on)'}")
+    if os.path.exists(KEYRING_MARKER):
+        print(f"⚠ agy가 키링을 건너뛰는 중 → 새 agy가 로그인을 요구합니다. 해결: ag-switch guard on (또는 rm {KEYRING_MARKER})")
     ls = meta.get("last_switch")
     if ls:
         print(f"마지막 전환: {ls.get('at')} → {ls.get('to')}")
@@ -481,6 +490,42 @@ def follower_running():
         if b"_follow" in argv and any(x.endswith(b"ag-switch") for x in argv):
             return True
     return False
+
+
+def systemctl_user(*args):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def guard_active():
+    return systemctl_user("is-active", GUARD_PATH_UNIT).stdout.strip() == "active"
+
+
+def cmd_guard(a):
+    """agy의 '키링 사용 불가' 표시 파일을 생기는 즉시 지우는 systemd path 유닛을 켜고 끔"""
+    if a.action == "on":
+        os.makedirs(UNIT_DST, exist_ok=True)
+        for u in GUARD_UNITS:
+            src = os.path.join(UNIT_SRC, u)
+            if not os.path.exists(src):
+                die(f"유닛 파일이 없습니다: {src}")
+            shutil.copy(src, os.path.join(UNIT_DST, u))
+        systemctl_user("daemon-reload")
+        r = systemctl_user("enable", "--now", GUARD_PATH_UNIT)
+        if r.returncode != 0:
+            die(f"켜지 못했습니다: {r.stderr.strip()}")
+        print("키링 지연 대비를 켰습니다. agy가 키링을 건너뛰는 표시 파일을 만들면 바로 지웁니다.")
+    elif a.action == "off":
+        systemctl_user("disable", "--now", GUARD_PATH_UNIT)
+        print("키링 지연 대비를 껐습니다.")
+    else:
+        print(f"키링 지연 대비(guard): {'켜짐' if guard_active() else '꺼짐'}  (켜기/끄기: ag-switch guard on|off)")
+        print(f"표시 파일: {'있음 ⚠ (새 agy가 로그인을 요구함)' if os.path.exists(KEYRING_MARKER) else '없음'}")
+        log = subprocess.run(["journalctl", "--user", "-u", GUARD_UNITS[1], "-o", "short",
+                              "--no-pager", "-g", "removed agy keyring marker"],
+                             capture_output=True, text=True).stdout.strip().splitlines()
+        log = [l for l in log if "removed agy keyring marker" in l]
+        if log:
+            print(f"지운 기록 {len(log)}건, 최근: {log[-1]}")
 
 
 def cmd_hold(a):
@@ -934,6 +979,8 @@ def main():
     s = sp.add_parser("hold", help="지금 계정을 고정(자동 전환 멈춤)")
     s.add_argument("hours", type=float, nargs="?", default=5, help="고정할 시간, 기본 5"); s.set_defaults(f=cmd_hold)
     s = sp.add_parser("resume", help="고정 해제"); s.set_defaults(f=cmd_resume)
+    s = sp.add_parser("guard", help="agy가 키링 지연 뒤 로그인을 요구하는 문제 대비 (on/off, 인자 없으면 상태)")
+    s.add_argument("action", nargs="?", choices=["on", "off"]); s.set_defaults(f=cmd_guard)
     s = sp.add_parser("_follow"); s.add_argument("name"); s.set_defaults(f=cmd_follow)
     s = sp.add_parser("clear"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_clear)
     s = sp.add_parser("remove"); s.add_argument("name"); s.set_defaults(f=cmd_remove)

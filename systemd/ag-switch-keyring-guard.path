@@ -1,0 +1,9 @@
+[Unit]
+Description=ag-switch: clear agy "keyring unavailable" marker (prevents spurious agy logout)
+
+[Path]
+PathExists=%h/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable
+Unit=ag-switch-keyring-guard.service
+
+[Install]
+WantedBy=default.target

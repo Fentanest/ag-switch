@@ -21,10 +21,11 @@
 6. [계정 전환](#계정-전환)
 7. [자동 감시](#자동-감시)
 8. [로그인 만료 대비](#로그인-만료-대비)
-9. [명령어 전체 목록](#명령어-전체-목록)
-10. [저장 위치](#저장-위치)
-11. [문제 해결](#문제-해결)
-12. [제거](#제거)
+9. [agy가 갑자기 로그인을 요구할 때 (guard)](#agy가-갑자기-로그인을-요구할-때-guard)
+10. [명령어 전체 목록](#명령어-전체-목록)
+11. [저장 위치](#저장-위치)
+12. [문제 해결](#문제-해결)
+13. [제거](#제거)
 
 ## 어떻게 동작하나요?
 
@@ -379,6 +380,36 @@ systemctl --user restart ag-switch-watch
   폴드2        c@example.com  (저장 2026-12-03 20:55)  ⚠ 로그인 만료 (2026-12-10 09:00 확인) → ag-switch login 폴드2
 ```
 
+## agy가 갑자기 로그인을 요구할 때 (guard)
+
+`ag-switch status`는 계정이 정상이라고 하는데, 새로 띄운 `agy`만 로그인을 요구할 때가 있습니다.
+계정이 풀린 게 아니라 **agy가 한 시간 동안 키링을 건너뛰는** 상태입니다.
+
+- agy는 약 1시간마다 토큰을 갱신해 키링에 저장합니다. 이 저장이 **5초를 넘기면** agy는
+  `~/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable` 파일을 만듭니다.
+- 이 파일이 있으면 그 뒤 1시간 동안 새로 실행되는 agy는 키링을 읽지 않고 비어 있는 파일 저장소만 봅니다.
+  그래서 "로그인하세요"가 나옵니다. 키링 안의 로그인 정보는 멀쩡합니다.
+- 키링 저장이 느려지는 흔한 이유는 오래 켜 둔 `gnome-keyring-daemon`의 메모리가 스왑으로 밀려나
+  디스크에서 다시 읽느라 몇 초씩 멈추는 경우입니다. 여러 agy가 동시에 토큰을 갱신하면 더 잘 생깁니다.
+
+`guard`를 켜 두면 이 표시 파일이 생기는 즉시 지웁니다(systemd path 유닛).
+
+```bash
+ag-switch guard on     # 켜기 (재부팅 뒤에도 유지)
+ag-switch guard off    # 끄기
+ag-switch guard        # 상태, 표시 파일 유무, 지운 기록
+```
+
+지운 기록은 `journalctl --user -u ag-switch-keyring-guard.service`로도 볼 수 있습니다.
+`ag-switch status`에도 guard 상태가 나오고, 표시 파일이 남아 있으면 경고를 띄웁니다.
+
+키링이 느려지는 원인 자체를 줄이려면(선택) 키링 데몬이 스왑으로 밀려나지 않게 할 수 있습니다.
+root 권한 없이 바로 적용되고 재부팅 뒤에도 유지됩니다.
+
+```bash
+systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # 되돌리기: =infinity
+```
+
 ## 명령어 전체 목록
 
 | 명령 | 하는 일 |
@@ -390,6 +421,7 @@ systemctl --user restart ag-switch-watch
 | `ag-switch next` | 다음 계정으로 전환 (한도 부족 기록이 있는 계정은 건너뜀, `use`처럼 고정) |
 | `ag-switch hold [시간]` | 지금 계정을 고정해 자동 전환 멈춤 (기본 5시간) |
 | `ag-switch resume` | 고정 풀기 |
+| `ag-switch guard [on\|off]` | agy가 키링 지연 뒤 로그인을 요구하는 문제 대비 켜기/끄기 (인자 없으면 상태) |
 | `ag-switch use 이름` | 특정 계정으로 전환 (5시간 고정, `--hold 시간`으로 조절, `--hold 0`은 고정 안 함) |
 | `ag-switch next --dry-run` / `use 이름 --dry-run` | 바꾸지 않고 할 일만 보기 |
 | `ag-switch login 이름` | 격리 환경에서 그 계정으로 로그인해 저장 (새 계정 추가 / 만료된 계정 다시 로그인) |
@@ -414,6 +446,8 @@ systemctl --user restart ag-switch-watch
 ## 문제 해결
 
 - **"로그인 만료"로 나옴 / 전환했는데 로그인하라고 나옴**: `ag-switch login 이름`으로 다시 로그인하세요.
+- **status는 정상인데 새 `agy`만 로그인하라고 나옴**: [guard](#agy가-갑자기-로그인을-요구할-때-guard)를 보세요.
+  당장은 `ag-switch guard on`이면 풀립니다.
 - **`usage --all`에서 "확인 실패"**: 네트워크 문제일 때가 많습니다. 잠시 후 다시 시도하세요.
 - **감시가 전환을 안 함**: `journalctl --user -u ag-switch-watch -n 50`으로 기록을 보세요.
   기본값은 Gemini 한도만 봅니다.

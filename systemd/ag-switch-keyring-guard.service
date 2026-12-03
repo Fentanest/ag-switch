@@ -1,0 +1,6 @@
+[Unit]
+Description=ag-switch: remove agy keyring-unavailable marker
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'f="%h/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable"; echo "removed agy keyring marker: $(cat "$f" 2>/dev/null)"; rm -f "$f"'
