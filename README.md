@@ -92,7 +92,7 @@ ag-switch list
 |---|---|
 | 데스크톱 앱 | 종료 → 전환 → 자동으로 다시 실행 |
 | 터미널에서 직접 띄운 `agy` | 종료 (`agy -c`로 대화 이어가기) |
-| [Paseo](https://paseo.sh) 에이전트(Antigravity) | **종료하지 않음.** 대화는 유지하고 프로세스만 `paseo agent reload`로 재시작. 대기 중이면 바로, 작업 중이면 그 작업이 끝난 뒤 |
+| Paseo 에이전트(Antigravity) | **종료하지 않음.** 대화는 유지하고 프로세스만 `paseo agent reload`로 재시작. 대기 중이면 바로, 작업 중이면 그 작업이 끝난 뒤 |
 
 Paseo 에이전트 재시작은 백그라운드에서 진행되고(`~/.local/share/ag-switch/follow.log`),
 그동안 이전 계정 프로세스가 키링을 되돌리면 다시 고쳐 놓습니다.
