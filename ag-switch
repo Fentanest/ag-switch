@@ -431,6 +431,58 @@ def cmd_next(a):
         set_hold(n, a.hold)
 
 
+def cmd_status(a):
+    """현재 계정, 고정, 한도, 감시 상태, 계정별 로테이션 상태를 한눈에"""
+    meta = load_meta()
+    cur = current_name(meta)
+    email = live_email()
+    if cur:
+        print(f"현재 계정: {cur} ({email})")
+    else:
+        print(f"현재 계정: {email + ' (저장 안 됨)' if email else '로그인 안 됨'}")
+    h = load_hold()
+    if h and h["account"] == cur:
+        print(f"📌 고정 중: {fmt_reset(datetime.fromisoformat(h['until']))}까지 자동 전환 안 함 (해제: ag-switch resume)")
+    if not a.quick:
+        print_usage(probe_usage(cur) if cur else read_usage(), cur)
+
+    act = subprocess.run(["systemctl", "--user", "is-active", "ag-switch-watch"],
+                         capture_output=True, text=True).stdout.strip()
+    print(f"\n자동 감시: {'켜짐' if act == 'active' else '꺼짐 (켜기: systemctl --user enable --now ag-switch-watch)'}")
+    ls = meta.get("last_switch")
+    if ls:
+        print(f"마지막 전환: {ls.get('at')} → {ls.get('to')}")
+    if follower_running():
+        print(f"전환 후 작업 진행 중: Paseo 에이전트 재시작 대기 / 키링 지키기 (기록: {FOLLOW_LOG})")
+
+    st = load_state()
+    print("\n계정별 상태:")
+    for n in meta["order"]:
+        acc = meta["accounts"][n]
+        if acc.get("expired"):
+            state = f"⚠ 로그인 만료 → ag-switch login {n}"
+        elif low_until(st, n):
+            state = f"한도 부족 (~{fmt_reset(low_until(st, n))} 리셋 예정)"
+        else:
+            state = "사용 가능"
+        print(f"  {'*' if n == cur else ' '} {n:12} {state}")
+
+
+def follower_running():
+    """전환 후 백그라운드 작업(_follow)이 돌고 있는지"""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if b"_follow" in argv and any(x.endswith(b"ag-switch") for x in argv):
+            return True
+    return False
+
+
 def cmd_hold(a):
     cur = current_name(load_meta())
     if not cur:
@@ -866,7 +918,9 @@ def cmd_watch(a):
 
 def main():
     p = argparse.ArgumentParser(prog="ag-switch", description="Antigravity 앱 + agy 계정 전환기")
-    sp = p.add_subparsers(dest="cmd", required=True)
+    sp = p.add_subparsers(dest="cmd")
+    s = sp.add_parser("status", help="현재 계정과 전체 상태 (인자 없이 실행해도 같음)")
+    s.add_argument("-q", "--quick", action="store_true", help="한도 확인 생략 (빠름)"); s.set_defaults(f=cmd_status)
     s = sp.add_parser("save"); s.add_argument("name"); s.set_defaults(f=cmd_save)
     s = sp.add_parser("list"); s.set_defaults(f=cmd_list)
     s = sp.add_parser("use"); s.add_argument("name"); s.add_argument("-y", "--yes", action="store_true")
@@ -900,6 +954,8 @@ def main():
                    help="바로 전환하지 않고 알림의 버튼을 눌러야 전환 (기본: 자동 전환)")
     s.set_defaults(f=cmd_watch)
     a = p.parse_args()
+    if not a.cmd:   # 인자 없이 실행하면 status
+        a = p.parse_args(["status"])
     a.f(a)
 
 
