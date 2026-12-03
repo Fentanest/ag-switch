@@ -547,6 +547,10 @@ def next_available(meta, st):
 
 
 def cmd_watch(a):
+    if a.all_models:
+        a.only = None
+    elif not a.only:
+        a.only = ["Gemini"]
     only = [s.lower() for s in (a.only or [])]
     print(f"한도 감시 시작: {a.interval}분마다, 남은 한도 {a.threshold}% 이하이면 "
           + ("자동 전환" if a.auto else "알림")
@@ -629,7 +633,9 @@ def main():
     s = sp.add_parser("watch")
     s.add_argument("--interval", type=int, default=10, help="확인 간격(분), 기본 10")
     s.add_argument("--threshold", type=int, default=5, help="이 %% 이하이면 알림, 기본 5")
-    s.add_argument("--only", action="append", help="감시할 분류 (예: --only Claude). 여러 번 지정 가능")
+    s.add_argument("--only", action="append",
+                   help="감시할 분류 (기본: Gemini). 예: --only Claude. 여러 번 지정 가능")
+    s.add_argument("--all-models", action="store_true", help="분류 상관없이 어느 한도든 부족하면 전환")
     s.add_argument("--recheck", type=int, default=30, help="한도 부족 계정을 다시 확인하는 간격(분), 기본 30")
     s.add_argument("--ask", dest="auto", action="store_false",
                    help="바로 전환하지 않고 알림의 버튼을 눌러야 전환 (기본: 자동 전환)")
