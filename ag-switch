@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""ag-switch: Antigravity 데스크톱 앱 + agy CLI 계정 전환기 (로컬 전용).
+
+앱과 agy는 시스템 키링의 항목 하나(service=gemini, username=antigravity)에
+로그인 정보를 함께 저장한다. 이 도구는 그 항목을 계정별로 키링 안에 따로
+보관해 두었다가 바꿔 끼운다. 비밀값은 키링 밖(디스크 평문)에 저장하지 않는다.
+
+  ag-switch save NAME     지금 로그인된 계정을 NAME으로 저장
+  ag-switch list          저장된 계정 목록 (* = 현재)
+  ag-switch use NAME      NAME 계정으로 전환
+  ag-switch next          저장 순서상 다음 계정으로 전환
+  ag-switch clear         로컬 로그인만 지움 (새 계정 로그인 준비용, 서버 로그아웃 아님)
+  ag-switch remove NAME   저장된 계정 삭제
+  ag-switch usage         현재 계정 남은 한도 (agy usage)
+  ag-switch watch         주기적으로 한도 확인, 임계값 이하이면 알림(+전환 버튼)
+"""
+import argparse, base64, json, os, shutil, signal, subprocess, sys, time
+from datetime import datetime, timezone
+
+import gi
+gi.require_version("Secret", "1")
+from gi.repository import Secret
+
+HOME = os.path.expanduser("~")
+DATA_DIR = os.path.join(HOME, ".local/share/ag-switch")
+META = os.path.join(DATA_DIR, "accounts.json")
+STATE = os.path.join(DATA_DIR, "watch_state.json")
+# 설치 위치가 다르면 환경변수로 지정: AG_SWITCH_AGY, AG_SWITCH_APP
+AGY = os.environ.get("AG_SWITCH_AGY") or shutil.which("agy") or os.path.join(HOME, ".local/bin/agy")
+APP = os.environ.get("AG_SWITCH_APP") or "/opt/Antigravity/antigravity"
+APP_DIR = os.path.dirname(APP) + "/"
+EXTRA_FILES = [os.path.join(HOME, ".config/antigravity/credential-user-scope")]
+
+LIVE_SCHEMA = Secret.Schema.new(
+    "org.freedesktop.Secret.Generic", Secret.SchemaFlags.NONE,
+    {"service": Secret.SchemaAttributeType.STRING, "username": Secret.SchemaAttributeType.STRING})
+LIVE_ATTRS = {"service": "gemini", "username": "antigravity"}
+LIVE_LABEL = "Password for 'antigravity' on 'gemini'"
+SNAP_SCHEMA = Secret.Schema.new(
+    "org.agswitch.Snapshot", Secret.SchemaFlags.NONE,
+    {"account": Secret.SchemaAttributeType.STRING})
+
+
+def die(msg):
+    print(f"오류: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ---------- 메타데이터 (비밀값 없음) ----------
+def load_meta():
+    try:
+        with open(META) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"order": [], "accounts": {}}
+
+
+def save_meta(m):
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    tmp = META + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(m, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, META)
+
+
+# ---------- 키링 ----------
+def live_get():
+    return Secret.password_lookup_sync(LIVE_SCHEMA, LIVE_ATTRS, None)
+
+
+def live_email(raw=None):
+    raw = raw if raw is not None else live_get()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw).get("id_token_email")
+    except Exception:
+        return None
+
+
+def snapshot_current():
+    raw = live_get()
+    if not raw:
+        return None
+    files = {}
+    for p in EXTRA_FILES:
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                files[p] = base64.b64encode(f.read()).decode()
+    return {"keyring": raw, "files": files}
+
+
+def snap_store(name, snap):
+    ok = Secret.password_store_sync(SNAP_SCHEMA, {"account": name}, Secret.COLLECTION_DEFAULT,
+                                    f"ag-switch: Antigravity account '{name}'", json.dumps(snap), None)
+    if not ok:
+        die("키링에 저장하지 못했습니다.")
+
+
+def snap_load(name):
+    raw = Secret.password_lookup_sync(SNAP_SCHEMA, {"account": name}, None)
+    return json.loads(raw) if raw else None
+
+
+def apply_snapshot(snap):
+    ok = Secret.password_store_sync(LIVE_SCHEMA, LIVE_ATTRS, Secret.COLLECTION_DEFAULT,
+                                    LIVE_LABEL, snap["keyring"], None)
+    if not ok:
+        die("키링 로그인 항목을 쓰지 못했습니다.")
+    for p in EXTRA_FILES:
+        if p in snap.get("files", {}):
+            os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(base64.b64decode(snap["files"][p]))
+            os.chmod(p, 0o600)
+        elif os.path.exists(p):
+            os.remove(p)
+
+
+def current_name(meta, email=None):
+    email = email or live_email()
+    for n, a in meta["accounts"].items():
+        if email and a.get("email") == email:
+            return n
+    return None
+
+
+def resave_current(meta):
+    """전환 직전, 현재 계정의 최신 토큰(갱신된 것)을 저장본에 반영."""
+    snap = snapshot_current()
+    if not snap:
+        return
+    n = current_name(meta, live_email(snap["keyring"]))
+    if n:
+        snap_store(n, snap)
+        meta["accounts"][n]["saved_at"] = now_str()
+
+
+def now_str():
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+# ---------- 프로세스 ----------
+def antigravity_procs():
+    """로그인 항목을 다시 쓸 수 있는 프로세스: 데스크톱 앱(+language_server), agy."""
+    me = os.getpid()
+    found = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+            exe = argv[0].decode(errors="replace")
+        except Exception:
+            continue
+        if exe.startswith(APP_DIR):
+            kind = "app"
+        elif exe == AGY or exe.endswith("/agy"):
+            if len(argv) > 1 and argv[1] == b"usage":
+                continue
+            kind = "agy"
+        else:
+            continue
+        found.append((int(pid), kind, b" ".join(argv).decode(errors="replace")[:90]))
+    return found
+
+
+def stop_procs(procs, timeout=15):
+    for pid, _, _ in procs:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        alive = [p for p in procs if os.path.exists(f"/proc/{p[0]}")]
+        if not alive:
+            return []
+        time.sleep(0.5)
+    return [p for p in procs if os.path.exists(f"/proc/{p[0]}")]
+
+
+# ---------- 명령 ----------
+def cmd_save(a):
+    snap = snapshot_current()
+    if not snap:
+        die("지금 로그인된 Antigravity 계정이 없습니다. 앱이나 agy로 먼저 로그인하세요.")
+    email = live_email(snap["keyring"])
+    meta = load_meta()
+    for n, acc in meta["accounts"].items():
+        if n != a.name and acc.get("email") == email:
+            die(f"이 계정({email})은 이미 '{n}'(으)로 저장돼 있습니다.")
+    snap_store(a.name, snap)
+    if a.name not in meta["order"]:
+        meta["order"].append(a.name)
+    meta["accounts"][a.name] = {"email": email, "saved_at": now_str()}
+    save_meta(meta)
+    print(f"저장했습니다: {a.name} ({email})")
+
+
+def cmd_list(a):
+    meta = load_meta()
+    cur = current_name(meta)
+    if not meta["order"]:
+        print("저장된 계정이 없습니다. 'ag-switch save 이름'으로 추가하세요.")
+    for n in meta["order"]:
+        acc = meta["accounts"][n]
+        print(f"{'*' if n == cur else ' '} {n:12} {acc.get('email')}  (저장 {acc.get('saved_at')})")
+    if not cur:
+        e = live_email()
+        print(f"\n현재 로그인: {e or '없음'}" + (" (저장 안 됨)" if e else ""))
+
+
+def switch_to(name, yes=False, relaunch=None):
+    meta = load_meta()
+    if name not in meta["accounts"]:
+        die(f"'{name}' 계정이 저장돼 있지 않습니다. (ag-switch list)")
+    snap = snap_load(name)
+    if not snap:
+        die(f"키링에서 '{name}' 저장본을 찾지 못했습니다. 다시 로그인해서 save 하세요.")
+    if current_name(meta) == name:
+        print(f"이미 '{name}' 계정입니다.")
+        return
+    procs = antigravity_procs()
+    app_was_running = any(k == "app" for _, k, _ in procs)
+    if procs:
+        n_agy = sum(1 for _, k, _ in procs if k == "agy")
+        print(f"실행 중인 Antigravity 프로그램: 앱 {'있음' if app_was_running else '없음'}, agy {n_agy}개")
+        print("이 프로그램들은 이전 계정의 토큰을 다시 저장할 수 있어서, 전환하려면 모두 종료해야 합니다.")
+        print("(agy 대화는 나중에 'agy -c'로 이어갈 수 있습니다.)")
+        if not yes:
+            if not sys.stdin.isatty() or input("종료하고 전환할까요? [y/N] ").strip().lower() != "y":
+                print("취소했습니다.")
+                return
+        left = stop_procs(procs)
+        if left:
+            die(f"종료되지 않은 프로세스가 있어 전환을 중단합니다: {[p[0] for p in left]}")
+    resave_current(meta)
+    apply_snapshot(snap)
+    meta["last_switch"] = {"to": name, "at": now_str()}
+    save_meta(meta)
+    print(f"전환 완료 → {name} ({meta['accounts'][name]['email']})")
+    if relaunch if relaunch is not None else app_was_running:
+        subprocess.Popen([APP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        print("데스크톱 앱을 다시 실행했습니다.")
+
+
+def next_name(meta):
+    order = meta["order"]
+    if len(order) < 2:
+        die("전환하려면 계정을 2개 이상 저장해야 합니다.")
+    cur = current_name(meta)
+    i = order.index(cur) if cur in order else -1
+    return order[(i + 1) % len(order)]
+
+
+def cmd_use(a):
+    switch_to(a.name, a.yes)
+
+
+def cmd_next(a):
+    switch_to(next_name(load_meta()), a.yes)
+
+
+def cmd_clear(a):
+    meta = load_meta()
+    email = live_email()
+    if not email:
+        print("이미 로그인 정보가 없습니다.")
+        return
+    if not current_name(meta, email):
+        die(f"현재 계정({email})이 저장돼 있지 않습니다. 먼저 'ag-switch save 이름'을 하세요.")
+    procs = antigravity_procs()
+    if procs:
+        if not a.yes and (not sys.stdin.isatty() or
+                          input(f"실행 중인 Antigravity 프로그램 {len(procs)}개를 종료할까요? [y/N] ").strip().lower() != "y"):
+            print("취소했습니다.")
+            return
+        if stop_procs(procs):
+            die("종료되지 않은 프로세스가 있어 중단합니다.")
+    resave_current(meta)
+    save_meta(meta)
+    Secret.password_clear_sync(LIVE_SCHEMA, LIVE_ATTRS, None)
+    for p in EXTRA_FILES:
+        if os.path.exists(p):
+            os.remove(p)
+    print("로컬 로그인 정보를 지웠습니다(저장본은 그대로). 이제 앱이나 agy에서 다른 계정으로 로그인하세요.")
+
+
+def cmd_remove(a):
+    meta = load_meta()
+    if a.name not in meta["accounts"]:
+        die(f"'{a.name}' 계정이 없습니다.")
+    Secret.password_clear_sync(SNAP_SCHEMA, {"account": a.name}, None)
+    meta["order"].remove(a.name)
+    del meta["accounts"][a.name]
+    save_meta(meta)
+    print(f"삭제했습니다: {a.name}")
+
+
+def read_usage():
+    """[(분류, 항목, 남은%, 리셋시각(datetime|None))]"""
+    out = subprocess.run([AGY, "usage"], capture_output=True, text=True, timeout=90).stdout
+    rows = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4 or not parts[2].endswith("%"):
+            continue
+        reset = None
+        try:
+            reset = datetime.fromisoformat(parts[3].replace("Z", "+00:00"))
+            if reset.year < 2000:
+                reset = None
+        except ValueError:
+            pass
+        rows.append((parts[0], parts[1], int(parts[2].rstrip("%")), reset))
+    return rows
+
+
+def fmt_reset(r):
+    return r.astimezone().strftime("%m/%d %H:%M") if r else "-"
+
+
+def cmd_usage(a):
+    meta = load_meta()
+    print(f"계정: {current_name(meta) or '(저장 안 됨)'} ({live_email()})")
+    for cat, lab, pct, reset in read_usage():
+        print(f"  {cat:24} {lab:28} {pct:3d}%  리셋 {fmt_reset(reset)}")
+
+
+def notify(title, body, action=None):
+    cmd = ["notify-send", "-a", "ag-switch", "-u", "critical", title, body]
+    if action:
+        cmd += ["-A", f"go={action}"]
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=3600).stdout.strip() == "go"
+        except subprocess.TimeoutExpired:
+            return False
+    subprocess.run(cmd)
+    return False
+
+
+def cmd_watch(a):
+    only = [s.lower() for s in (a.only or [])]
+    print(f"한도 감시 시작: {a.interval}분마다, 남은 한도 {a.threshold}% 이하이면 알림"
+          + (f" (대상: {', '.join(a.only)})" if only else "") + ". 끄려면 Ctrl+C")
+    while True:
+        try:
+            meta = load_meta()
+            cur = current_name(meta)
+            low = [r for r in read_usage() if r[2] <= a.threshold
+                   and (not only or any(o in r[0].lower() for o in only))]
+            try:
+                with open(STATE) as f:
+                    st = json.load(f)
+            except Exception:
+                st = {}
+            key = f"{cur}|" + "|".join(f"{c}/{l}/{fmt_reset(r)}" for c, l, _, r in low)
+            if low and st.get("notified") != key:
+                st["notified"] = key
+                os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+                with open(STATE, "w") as f:
+                    json.dump(st, f)
+                body = "\n".join(f"{c} · {l}: {p}% (리셋 {fmt_reset(r)})" for c, l, p, r in low)
+                nxt = next_name(meta) if len(meta["order"]) >= 2 else None
+                if nxt and a.auto:
+                    notify(f"ag-switch: {cur} 한도 부족 → {nxt}(으)로 자동 전환", body)
+                    switch_to(nxt, yes=True)
+                elif nxt:
+                    body += f"\n\n전환하면 실행 중인 앱과 agy가 종료됩니다."
+                    if notify(f"ag-switch: {cur or '현재 계정'} 한도 부족", body, f"{nxt}(으)로 전환"):
+                        switch_to(nxt, yes=True)
+                else:
+                    notify(f"ag-switch: 한도 부족", body)
+        except Exception as e:
+            print(f"[{now_str()}] 확인 실패: {e}", file=sys.stderr)
+        time.sleep(a.interval * 60)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ag-switch", description="Antigravity 앱 + agy 계정 전환기")
+    sp = p.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("save"); s.add_argument("name"); s.set_defaults(f=cmd_save)
+    s = sp.add_parser("list"); s.set_defaults(f=cmd_list)
+    s = sp.add_parser("use"); s.add_argument("name"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_use)
+    s = sp.add_parser("next"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_next)
+    s = sp.add_parser("clear"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_clear)
+    s = sp.add_parser("remove"); s.add_argument("name"); s.set_defaults(f=cmd_remove)
+    s = sp.add_parser("usage"); s.set_defaults(f=cmd_usage)
+    s = sp.add_parser("watch")
+    s.add_argument("--interval", type=int, default=10, help="확인 간격(분), 기본 10")
+    s.add_argument("--threshold", type=int, default=5, help="이 %% 이하이면 알림, 기본 5")
+    s.add_argument("--only", action="append", help="감시할 분류 (예: --only Claude). 여러 번 지정 가능")
+    s.add_argument("--auto", action="store_true", help="알림 버튼 없이 바로 전환")
+    s.set_defaults(f=cmd_watch)
+    a = p.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()
