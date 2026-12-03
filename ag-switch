@@ -205,6 +205,20 @@ def stop_procs(procs, timeout=15):
     return [p for p in procs if os.path.exists(f"/proc/{p[0]}")]
 
 
+def spawn_detached(cmd, log_path=None):
+    """감시 서비스(systemd) 안에서 띄운 프로세스는 서비스가 재시작될 때 같이 꺼진다.
+    그래서 systemd 아래에서는 systemd-run으로 서비스 밖에 따로 띄운다."""
+    if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        cmd = ["systemd-run", "--user", "--collect", "--quiet"] + cmd
+        out = subprocess.DEVNULL
+        if log_path:   # systemd-run 아래에서는 출력이 저널로 가므로 셸로 파일에 붙인다
+            cmd = cmd[:4] + ["sh", "-c", 'exec "$@" >>"$0" 2>&1', log_path] + cmd[4:]
+        subprocess.run(cmd, stdout=out, stderr=out)
+        return
+    out = open(log_path, "a") if log_path else subprocess.DEVNULL
+    subprocess.Popen(cmd, stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
 # ---------- 명령 ----------
 def cmd_save(a):
     snap = snapshot_current()
@@ -298,13 +312,10 @@ def switch_to(name, yes=False, relaunch=None, dry_run=False):
     if old_agy or agents:
         # Paseo 에이전트 재시작 + 이전 계정 프로세스가 키링을 되돌리지 않게 지키는 작업을 백그라운드로
         os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
-        with open(FOLLOW_LOG, "a") as log:
-            subprocess.Popen([sys.executable, os.path.realpath(__file__), "_follow", name],
-                             stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+        spawn_detached([sys.executable, os.path.realpath(__file__), "_follow", name], FOLLOW_LOG)
         print(f"남은 작업(Paseo 재시작, 키링 지키기)은 백그라운드에서 진행합니다 (로그: {FOLLOW_LOG})")
     if relaunch if relaunch is not None else bool(app):
-        subprocess.Popen([APP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+        spawn_detached([APP])
         print("데스크톱 앱을 다시 실행했습니다.")
 
 
@@ -546,6 +557,25 @@ def next_available(meta, st):
     return None
 
 
+def pick_next(meta, st, is_low):
+    """넘어갈 계정을 고른다. 후보의 한도를 먼저 확인해서, 부족하면 기록하고 다음 후보로."""
+    tried = set()
+    while True:
+        n = next_available(meta, st)
+        if not n or n in tried:
+            return None
+        tried.add(n)
+        rows = probe_usage(n)
+        st.setdefault("probed", {})[n] = datetime.now(timezone.utc).isoformat()
+        still = is_low(rows) if rows is not None else []
+        if not still:
+            return n          # 확인 결과 넉넉하거나, 확인할 수 없으면(None) 일단 후보로
+        st.setdefault("low", {})[n] = max(
+            [r for *_, r in still if r],
+            default=datetime.now(timezone.utc) + timedelta(hours=5)).isoformat()
+        print(f"[{now_str()}] {n}: 전환 전 확인 결과 한도 부족이라 건너뜀", flush=True)
+
+
 def cmd_watch(a):
     if a.all_models:
         a.only = None
@@ -597,7 +627,8 @@ def cmd_watch(a):
             save_state(st)
             if low:
                 body = "\n".join(f"{c} · {l}: {p}% (리셋 {fmt_reset(r)})" for c, l, p, r in low)
-                nxt = next_available(meta, st) if len(meta["order"]) >= 2 else None
+                nxt = pick_next(meta, st, is_low) if len(meta["order"]) >= 2 and cur else None
+                save_state(st)
                 if nxt and a.auto and cur:   # 저장 안 된 계정에서는 자동 전환 안 함(로그인 유실 방지)
                     # 다른 계정이 리셋돼서 쓸 수 있게 되면 알림을 이미 보냈어도 전환
                     notify(f"ag-switch: {cur} 한도 부족 → {nxt}(으)로 자동 전환", body)
