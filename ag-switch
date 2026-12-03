@@ -14,7 +14,7 @@
   ag-switch usage         현재 계정 남은 한도 (agy usage)
   ag-switch watch         주기적으로 한도 확인, 임계값 이하이면 알림(+전환 버튼)
 """
-import argparse, base64, contextlib, fcntl, json, os, shutil, signal, subprocess, sys, time
+import argparse, base64, contextlib, fcntl, json, os, shutil, signal, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
 
 import gi
@@ -426,11 +426,15 @@ def cmd_remove(a):
     print(f"삭제했습니다: {a.name}")
 
 
-def read_usage():
-    """[(분류, 항목, 남은%, 리셋시각(datetime|None))]"""
-    out = subprocess.run([AGY, "usage"], capture_output=True, text=True, timeout=90).stdout
+def read_usage(env=None, cwd=None):
+    """[(분류, 항목, 남은%, 리셋시각(datetime|None))]. 실패하면 None."""
+    try:
+        r = subprocess.run([AGY, "usage"], capture_output=True, text=True, timeout=120,
+                           env=env, cwd=cwd, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None
     rows = []
-    for line in out.splitlines():
+    for line in r.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) != 4 or not parts[2].endswith("%"):
             continue
@@ -442,40 +446,47 @@ def read_usage():
         except ValueError:
             pass
         rows.append((parts[0], parts[1], int(parts[2].rstrip("%")), reset))
-    return rows
+    return rows or None
 
 
 def probe_usage(name):
-    """저장된 계정 NAME의 한도를 확인. 현재 계정이 아니면 키링을 몇 초간 그 계정으로
-    바꿔 'agy usage'를 실행하고 원래대로 되돌린다. 확인할 수 없으면 None.
+    """저장된 계정 NAME의 한도를 확인. 실패하면 None.
 
-    안전장치: 지금 '저장된 계정'으로 로그인돼 있을 때만 바꿔 끼운다. 로그인 정보가
-    비었거나 저장 안 된 계정이면(새 계정을 로그인하는 중일 수 있음) 건드리지 않는다."""
+    현재 계정이 아니면 '격리 실행'한다: 임시 폴더를 홈으로 삼고, agy가 키링 대신 파일에서
+    로그인 정보를 읽게 하는 AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 을 켠 뒤, 그 파일에 NAME의
+    저장본을 넣고 'agy usage'를 실행한다. 키링 연결(DBUS)도 넘기지 않으므로 실제 키링과
+    실행 중인 agy는 전혀 영향을 받지 않는다."""
     meta = load_meta()
-    cur = current_name(meta)
-    if cur == name:
+    if current_name(meta) == name:
         return read_usage()
-    if not cur:
-        return None
     snap = snap_load(name)
     if not snap:
         return None
     email = meta["accounts"][name].get("email")
-    with keyring_lock():
-        orig = snapshot_current()
-        if current_name(meta, live_email(orig["keyring"]) if orig else None) != cur:
-            return None
-        rows = None
+    base = os.environ.get("XDG_RUNTIME_DIR") or DATA_DIR   # 가능하면 메모리(tmpfs)에
+    os.makedirs(base, exist_ok=True)
+    home = tempfile.mkdtemp(prefix="ag-switch-probe-", dir=base)   # 권한 700
+    try:
+        tok = os.path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token")
+        os.makedirs(os.path.dirname(tok), mode=0o700)
+        fd = os.open(tok, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(snap["keyring"])
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home,
+               "LANG": os.environ.get("LANG", "C.UTF-8"), "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
+        rows = read_usage(env=env, cwd=home)
+        # 확인하면서 agy가 토큰을 갱신했으면 저장본에 반영
         try:
-            apply_snapshot(snap)
-            rows = read_usage() if live_email() == email else None
-        finally:
-            after = snapshot_current()
-            if after and live_email(after["keyring"]) == email:
-                snap_store(name, after)      # 확인하면서 갱신된 토큰을 저장본에 반영
-                apply_snapshot(orig)         # 원래 계정으로 되돌림
-            # 그 사이 다른 프로그램이 로그인 항목을 바꿨으면 그대로 둔다
-    return rows
+            with open(tok) as f:
+                new = f.read()
+            if new != snap["keyring"] and live_email(new) == email:
+                snap["keyring"] = new
+                snap_store(name, snap)
+        except OSError:
+            pass
+        return rows
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def fmt_reset(r):
@@ -499,15 +510,9 @@ def cmd_usage(a):
         return
     if not meta["order"]:
         die("저장된 계정이 없습니다.")
-    if not cur:
-        print("참고: 지금 저장된 계정으로 로그인돼 있지 않아 다른 계정은 확인하지 않습니다.\n")
     for n in meta["order"]:
-        print(f"{'*' if n == cur else ' '} {n} ({meta['accounts'][n].get('email')})")
-        rows = probe_usage(n)
-        if rows is None and not cur:
-            print("  (건너뜀)")
-        else:
-            print_usage(rows)
+        print(f"{'*' if n == cur else ' '} {n} ({meta['accounts'][n].get('email')})", flush=True)
+        print_usage(probe_usage(n))
 
 
 def notify(title, body, action=None):
@@ -591,7 +596,10 @@ def cmd_watch(a):
             cur = current_name(meta)
             is_low = lambda rows: [r for r in rows if r[2] <= a.threshold
                                    and (not only or any(o in r[0].lower() for o in only))]
-            low = is_low(read_usage())
+            cur_rows = read_usage()
+            if cur_rows is None:
+                raise RuntimeError("현재 계정 한도 확인 실패 (네트워크 또는 로그인 문제)")
+            low = is_low(cur_rows)
             st = load_state()
             # 한도 부족으로 빠진 계정을 주기적으로 다시 확인 (예정보다 일찍 풀리는 경우)
             for n in list(st.get("low", {})):
