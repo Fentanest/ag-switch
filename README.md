@@ -169,6 +169,15 @@ ag-switch move 폴드1 1          # 폴드1 하나만 1번째로 옮기기
 
 자동 감시가 켜져 있어도 다시 시작할 필요 없이 다음 확인부터 새 순서를 따릅니다.
 
+### 이름 바꾸기: `ag-switch rename 옛이름 새이름`
+
+```bash
+ag-switch rename 폴드1 업무용
+```
+
+다시 로그인할 필요가 없습니다. 키링에 있는 로그인 사본을 새 이름으로 옮기고,
+전환 순서 자리, 한도 부족·로그인 만료 기록, 고정(hold) 상태도 그대로 새 이름으로 따라갑니다.
+
 > **계정을 바꿀 때 앱의 "로그아웃" 버튼은 쓰지 마세요.** 로그아웃이 서버 쪽 로그인까지 끊으면
 > 저장해 둔 사본도 못 쓰게 될 수 있습니다.
 
@@ -467,6 +476,7 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | `ag-switch save 이름` | 지금 로그인된 계정을 저장 (같은 이름이면 갱신) |
 | `ag-switch clear` | 이 PC의 로그인만 지움 (새 계정 등록용, 서버 로그아웃 아님) |
 | `ag-switch remove 이름` | 저장한 계정 삭제 |
+| `ag-switch rename 옛이름 새이름` | 계정 이름 바꾸기 (다시 로그인 필요 없음, 순서·기록 유지) |
 | `ag-switch order` | 전환 순서 바꾸기 화면 (↑↓ 선택, +/- 옮기기, F10 저장) |
 | `ag-switch order 이름…` / `order --show` | 화면 없이 순서 지정 (안 적은 계정은 뒤로) / 순서만 보기 |
 | `ag-switch move 이름 N` | 계정 하나를 N번째로 옮기기 |

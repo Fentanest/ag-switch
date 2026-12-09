@@ -11,6 +11,7 @@
   ag-switch next          전환 순서상 다음 계정으로 전환
   ag-switch clear         로컬 로그인만 지움 (새 계정 로그인 준비용, 서버 로그아웃 아님)
   ag-switch remove NAME   저장된 계정 삭제
+  ag-switch rename OLD NEW  계정 이름 바꾸기 (다시 로그인 필요 없음)
   ag-switch order         전환 순서 바꾸기 화면 (↑↓ 선택, +/- 옮기기)
   ag-switch move NAME N   NAME을 N번째로 옮기기
   ag-switch usage         현재 계정 남은 한도 (agy usage)
@@ -791,6 +792,49 @@ def cmd_move(a):
     print_order(meta)
 
 
+def cmd_rename(a):
+    """이름만 바꾼다: 키링 저장본을 새 이름으로 옮기고, 순서 자리와 감시/고정 기록도 그대로 따라간다."""
+    old, new = a.old, a.new.strip()
+    if not new or new.startswith("-") or any(c.isspace() for c in new):
+        die("새 이름은 공백 없이, '-'로 시작하지 않게 적으세요.")
+    if old == new:
+        die("지금 이름과 같습니다.")
+    with keyring_lock():
+        meta = load_meta()
+        if old not in meta["accounts"]:
+            die(f"'{old}' 계정이 없습니다.")
+        if new in meta["accounts"]:
+            die(f"'{new}' 이름은 이미 있습니다.")
+        snap = snap_load(old)
+        if not snap:
+            die(f"키링에 '{old}' 저장본이 없습니다. 'ag-switch login {new}'로 다시 등록하세요.")
+        snap_store(new, snap)   # 새 이름으로 먼저 복사하고 확인한 뒤에 옛 것을 지운다
+        if snap_load(new) != snap:
+            Secret.password_clear_sync(SNAP_SCHEMA, {"account": new}, None)
+            die("키링에 새 이름으로 저장하지 못했습니다. 아무것도 바꾸지 않았습니다.")
+        meta["order"] = [new if n == old else n for n in meta["order"]]
+        meta["accounts"] = {(new if n == old else n): v for n, v in meta["accounts"].items()}
+        if meta.get("last_switch", {}).get("to") == old:
+            meta["last_switch"]["to"] = new
+        save_meta(meta)
+        Secret.password_clear_sync(SNAP_SCHEMA, {"account": old}, None)
+
+    st = load_state()
+    changed = False
+    for k in ("low", "probed", "alive", "expired_notified"):
+        d = st.get(k)
+        if isinstance(d, dict) and old in d:
+            d[new] = d.pop(old)
+            changed = True
+    if changed:
+        save_state(st)
+    h = load_hold()
+    if h and h["account"] == old:
+        with open(HOLD, "w") as f:
+            json.dump({"account": new, "until": h["until"]}, f)
+    print(f"이름을 바꿨습니다: {old} → {new} ({meta['accounts'][new].get('email')})")
+
+
 LAST_ERR = None   # 마지막 read_usage 실패 이유: "auth"(로그인 만료) / "other"(네트워크 등)
 
 
@@ -1161,6 +1205,8 @@ def main():
     s = sp.add_parser("_follow"); s.add_argument("name"); s.set_defaults(f=cmd_follow)
     s = sp.add_parser("clear"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_clear)
     s = sp.add_parser("remove"); s.add_argument("name"); s.set_defaults(f=cmd_remove)
+    s = sp.add_parser("rename", help="계정 이름 바꾸기 (다시 로그인 필요 없음, 순서·기록 유지)")
+    s.add_argument("old"); s.add_argument("new"); s.set_defaults(f=cmd_rename)
     s = sp.add_parser("order", help="전환 순서 바꾸기 화면 (BIOS 부팅 순서처럼 ↑↓, +/-)")
     s.add_argument("names", nargs="*", help="화면 없이 바로 지정: 적은 순서대로 앞에 두고 빠진 계정은 뒤로")
     s.add_argument("--show", action="store_true", help="편집 화면 없이 순서만 보기"); s.set_defaults(f=cmd_order)
