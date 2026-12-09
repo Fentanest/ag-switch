@@ -125,12 +125,49 @@ ag-switch save 폴드1
 ### 결과
 
 ```
-* 울트라       a@example.com  (저장 2026-12-03 20:53)
-  폴드1        b@example.com  (저장 2026-12-03 20:54)
-  폴드2        c@example.com  (저장 2026-12-03 20:55)
+* 1. 울트라       a@example.com  (저장 2026-12-03 20:53)
+  2. 폴드1        b@example.com  (저장 2026-12-03 20:54)
+  3. 폴드2        c@example.com  (저장 2026-12-03 20:55)
 ```
 
-`*`는 지금 로그인된 계정입니다. 전환 순서는 저장한 순서입니다.
+`*`는 지금 로그인된 계정, 숫자는 전환 순서입니다. 처음에는 저장한 순서이고, 바꿀 수 있습니다.
+
+### 전환 순서 바꾸기: `ag-switch order`
+
+`next`와 자동 전환은 이 순서대로 다음 계정으로 넘어갑니다(마지막 다음은 처음).
+`ag-switch order`를 실행하면 BIOS 부팅 순서 화면처럼 바꿀 수 있습니다.
+
+```
+  ag-switch 전환 순서
+  위에서부터 차례로 전환합니다 (마지막 다음은 처음으로)
+
+    1. 울트라      a@example.com                   * 현재
+ ▶  2. 폴드1       b@example.com
+    3. 폴드2       c@example.com                   ⚠ 로그인 만료
+
+  ↑↓  선택        +/-  위/아래로 옮기기     Space  집어서 옮기기
+  1~9  그 자리로 보내기
+  F10/s  저장하고 끝내기      Esc/q  저장 안 하고 끝내기
+```
+
+| 키 | 하는 일 |
+|---|---|
+| `↑` `↓` | 계정 고르기 |
+| `+` / `-` (또는 `F5`/`F6`, `Shift+↑↓`) | 고른 계정을 한 칸 위/아래로 |
+| `Space` | 집기 → `↑↓`로 끌고 다니다가 `Space`(또는 `Enter`)로 내려놓기 |
+| `1`~`9` | 고른 계정을 그 번호 자리로 |
+| `F10`, `s`, `Enter` | 저장하고 끝내기 |
+| `Esc`, `q` | 저장 안 하고 끝내기 |
+
+스크립트에서 쓰거나 화면 없이 바로 바꾸려면:
+
+```bash
+ag-switch order --show          # 순서만 보기
+ag-switch order 폴드2 울트라    # 적은 순서대로 앞에 두고, 안 적은 계정(폴드1)은 원래 순서대로 뒤에
+ag-switch move 폴드1 1          # 폴드1 하나만 1번째로 옮기기
+```
+
+자동 감시가 켜져 있어도 다시 시작할 필요 없이 다음 확인부터 새 순서를 따릅니다.
 
 > **계정을 바꿀 때 앱의 "로그아웃" 버튼은 쓰지 마세요.** 로그아웃이 서버 쪽 로그인까지 끊으면
 > 저장해 둔 사본도 못 쓰게 될 수 있습니다.
@@ -175,6 +212,8 @@ ag-switch save 폴드1
 ```
 
 - 숫자는 **남은** 한도입니다 (100% = 하나도 안 씀).
+- 터미널에서는 **주간(Weekly) 한도는 청록색, 5시간(Five Hour) 한도는 자주색**으로 칠해서 구분합니다.
+  색이 싫으면 `NO_COLOR=1`을 설정하세요. 파이프나 파일로 보낼 때는 자동으로 색을 뺍니다.
 - `리셋`은 그 한도가 다시 채워지는 시각(내 PC 시간대)입니다. `-`는 아직 안 써서 리셋 예정이 없다는 뜻입니다.
 - 내부적으로 `agy usage`를 실행해서 보기 좋게 정리한 것입니다.
 
@@ -213,7 +252,7 @@ ag-switch save 폴드1
 ## 계정 전환
 
 ```bash
-ag-switch next              # 저장 순서상 다음 계정으로 (한도 부족으로 기록된 계정은 건너뜀)
+ag-switch next              # 전환 순서상 다음 계정으로 (한도 부족으로 기록된 계정은 건너뜀)
 ag-switch use 폴드1          # 특정 계정으로 (직접 바꾸면 5시간 고정, 아래 참고)
 ag-switch next --dry-run    # 실제로 바꾸지 않고 무엇을 할지만 보기
 ```
@@ -415,7 +454,7 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | 명령 | 하는 일 |
 |---|---|
 | `ag-switch` / `ag-switch status` | 지금 계정, 한도, 고정, 감시 상태, 계정별 로테이션 상태 (`-q`: 한도 확인 생략) |
-| `ag-switch list` | 저장된 계정 목록 (`*` = 지금 로그인된 계정) |
+| `ag-switch list` | 저장된 계정 목록 (`*` = 지금 로그인된 계정, 숫자 = 전환 순서) |
 | `ag-switch usage` | 지금 계정의 남은 한도와 리셋 시각 |
 | `ag-switch usage --all` | 저장한 계정 전부의 남은 한도 |
 | `ag-switch next` | 다음 계정으로 전환 (한도 부족 기록이 있는 계정은 건너뜀, `use`처럼 고정) |
@@ -428,6 +467,9 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | `ag-switch save 이름` | 지금 로그인된 계정을 저장 (같은 이름이면 갱신) |
 | `ag-switch clear` | 이 PC의 로그인만 지움 (새 계정 등록용, 서버 로그아웃 아님) |
 | `ag-switch remove 이름` | 저장한 계정 삭제 |
+| `ag-switch order` | 전환 순서 바꾸기 화면 (↑↓ 선택, +/- 옮기기, F10 저장) |
+| `ag-switch order 이름…` / `order --show` | 화면 없이 순서 지정 (안 적은 계정은 뒤로) / 순서만 보기 |
+| `ag-switch move 이름 N` | 계정 하나를 N번째로 옮기기 |
 | `ag-switch watch [옵션]` | 한도 감시 (보통은 systemctl로 켬) |
 
 `use`, `next`, `clear`, `login`은 확인 질문을 건너뛰는 `-y` 옵션이 있습니다.
@@ -437,7 +479,7 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | 내용 | 위치 |
 |---|---|
 | 계정별 로그인 정보 사본 | 시스템 키링 (`ag-switch: Antigravity account '이름'` 항목) |
-| 계정 이름·이메일·저장 순서 (비밀값 없음) | `~/.local/share/ag-switch/accounts.json` |
+| 계정 이름·이메일·전환 순서 (비밀값 없음) | `~/.local/share/ag-switch/accounts.json` |
 | 감시 상태 (한도 부족 기록, 마지막 확인 시각) | `~/.local/share/ag-switch/watch_state.json` |
 | 전환 후 백그라운드 작업 기록 | `~/.local/share/ag-switch/follow.log` |
 

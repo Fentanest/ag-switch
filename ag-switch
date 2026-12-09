@@ -8,9 +8,11 @@
   ag-switch save NAME     지금 로그인된 계정을 NAME으로 저장
   ag-switch list          저장된 계정 목록 (* = 현재)
   ag-switch use NAME      NAME 계정으로 전환
-  ag-switch next          저장 순서상 다음 계정으로 전환
+  ag-switch next          전환 순서상 다음 계정으로 전환
   ag-switch clear         로컬 로그인만 지움 (새 계정 로그인 준비용, 서버 로그아웃 아님)
   ag-switch remove NAME   저장된 계정 삭제
+  ag-switch order         전환 순서 바꾸기 화면 (↑↓ 선택, +/- 옮기기)
+  ag-switch move NAME N   NAME을 N번째로 옮기기
   ag-switch usage         현재 계정 남은 한도 (agy usage)
   ag-switch watch         주기적으로 한도 확인, 임계값 이하이면 알림(+전환 버튼)
 """
@@ -248,9 +250,9 @@ def cmd_list(a):
     cur = current_name(meta)
     if not meta["order"]:
         print("저장된 계정이 없습니다. 'ag-switch save 이름'으로 추가하세요.")
-    for n in meta["order"]:
+    for i, n in enumerate(meta["order"], 1):
         acc = meta["accounts"][n]
-        print(f"{'*' if n == cur else ' '} {n:12} {acc.get('email')}  (저장 {acc.get('saved_at')})"
+        print(f"{'*' if n == cur else ' '} {i}. {n:12} {acc.get('email')}  (저장 {acc.get('saved_at')})"
               + (f"  ⚠ 로그인 만료 ({acc['expired']} 확인) → ag-switch login {n}" if acc.get("expired") else ""))
     if not cur:
         e = live_email()
@@ -629,6 +631,166 @@ def cmd_remove(a):
     print(f"삭제했습니다: {a.name}")
 
 
+def print_order(meta):
+    cur = current_name(meta)
+    for i, n in enumerate(meta["order"], 1):
+        print(f"{'*' if n == cur else ' '} {i}. {n}")
+
+
+def dwidth(t):
+    """터미널에 보이는 폭 (한글 등 넓은 글자는 2칸)"""
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in t)
+
+
+def dpad(t, n):
+    return t + " " * max(0, n - dwidth(t))
+
+
+def order_editor(meta):
+    """BIOS 부팅 순서처럼 화면에서 순서를 바꾸는 편집기. 저장하면 새 순서, 취소하면 None."""
+    import curses, locale
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")   # Esc 키 반응 빠르게
+    cur = current_name(meta)
+    st = load_state()
+    order = list(meta["order"])
+    namew = max(dwidth(n) for n in order) + 2
+
+    def note(n):
+        acc = meta["accounts"][n]
+        if acc.get("expired"):
+            return "⚠ 로그인 만료"
+        if low_until(st, n):
+            return f"한도 부족 (~{fmt_reset(low_until(st, n))})"
+        return ""
+
+    def run(scr):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        hl = curses.A_REVERSE
+        try:
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_CYAN, -1)
+            curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+            title, grabbed = curses.color_pair(1) | curses.A_BOLD, curses.color_pair(2) | curses.A_BOLD
+        except curses.error:
+            title, grabbed = curses.A_BOLD, curses.A_REVERSE | curses.A_BOLD
+        sel, grab = 0, False
+
+        def put(y, x, text, attr=0):
+            try:
+                scr.addstr(y, x, text, attr)
+            except curses.error:
+                pass   # 창이 작으면 넘치는 부분은 안 그림
+
+        def shift(d):
+            nonlocal sel
+            j = sel + d
+            if 0 <= j < len(order):
+                order[sel], order[j] = order[j], order[sel]
+                sel = j
+
+        while True:
+            scr.erase()
+            put(0, 2, "ag-switch 전환 순서", title)
+            put(1, 2, "위에서부터 차례로 전환합니다 (마지막 다음은 처음으로)")
+            for i, n in enumerate(order):
+                mark = "↕" if grab and i == sel else ("▶" if i == sel else " ")
+                line = f" {mark} {i + 1}. {dpad(n, namew)}{dpad(meta['accounts'][n].get('email') or '', 30)}"
+                line += ("  * 현재" if n == cur else "") + (f"  {note(n)}" if note(n) else "")
+                put(3 + i, 2, line, (grabbed if grab else hl) if i == sel else 0)
+            y = 4 + len(order)
+            if grab:
+                put(y, 2, "↑↓  옮기기      Space/Enter  내려놓기", curses.A_BOLD)
+            else:
+                put(y, 2, "↑↓  선택        +/-  위/아래로 옮기기     Space  집어서 옮기기")
+                put(y + 1, 2, "1~9  그 자리로 보내기")
+            put(y + 2, 2, "F10/s  저장하고 끝내기      Esc/q  저장 안 하고 끝내기")
+            scr.refresh()
+
+            k = scr.getch()
+            up = k in (curses.KEY_UP, ord("k"))
+            down = k in (curses.KEY_DOWN, ord("j"))
+            if grab:
+                if up:
+                    shift(-1)
+                elif down:
+                    shift(1)
+                elif k in (ord(" "), 10, 13, curses.KEY_ENTER, 27, ord("q"), ord("Q")):
+                    grab = False
+                continue
+            if up:
+                sel = max(0, sel - 1)
+            elif down:
+                sel = min(len(order) - 1, sel + 1)
+            elif k in (ord("+"), ord("="), curses.KEY_SR, curses.KEY_F5):
+                shift(-1)
+            elif k in (ord("-"), ord("_"), curses.KEY_SF, curses.KEY_F6):
+                shift(1)
+            elif k == ord(" "):
+                grab = True
+            elif ord("1") <= k <= ord("9") and k - ord("1") < len(order):
+                n = order.pop(sel)
+                sel = k - ord("1")
+                order.insert(sel, n)
+            elif k in (curses.KEY_F10, ord("s"), ord("S"), 10, 13, curses.KEY_ENTER):
+                return order
+            elif k in (27, ord("q"), ord("Q")):
+                return None
+
+    try:
+        return curses.wrapper(run)
+    except KeyboardInterrupt:
+        return None
+
+
+def cmd_order(a):
+    """인자 없이 터미널에서 실행하면 편집 화면. 이름을 주면 그 순서대로 앞에 두고, 빠진 계정은 기존 순서대로 뒤에 붙인다."""
+    meta = load_meta()
+    if not meta["order"]:
+        die("저장된 계정이 없습니다.")
+    if a.names:
+        unknown = [n for n in a.names if n not in meta["accounts"]]
+        if unknown:
+            die(f"없는 계정: {', '.join(unknown)}")
+        if len(set(a.names)) != len(a.names):
+            die("같은 이름을 두 번 적었습니다.")
+        new = list(a.names)
+    elif sys.stdin.isatty() and sys.stdout.isatty() and not a.show:
+        new = order_editor(meta)
+        if new is None or new == meta["order"]:
+            print("순서를 바꾸지 않았습니다:")
+            print_order(meta)
+            return
+    else:
+        print("전환 순서 (next/자동 전환은 이 순서로, 마지막 다음은 처음으로):")
+        print_order(meta)
+        return
+    # 편집하는 동안 감시가 meta를 고쳤을 수 있으니 다시 읽고 순서만 바꾼다
+    meta = load_meta()
+    meta["order"] = [n for n in new if n in meta["accounts"]] + [n for n in meta["order"] if n not in new]
+    save_meta(meta)
+    print("전환 순서를 바꿨습니다:")
+    print_order(meta)
+
+
+def cmd_move(a):
+    meta = load_meta()
+    if a.name not in meta["accounts"]:
+        die(f"'{a.name}' 계정이 없습니다.")
+    order = meta["order"]
+    if not 1 <= a.pos <= len(order):
+        die(f"위치는 1~{len(order)} 사이로 적으세요.")
+    order.remove(a.name)
+    order.insert(a.pos - 1, a.name)
+    save_meta(meta)
+    print(f"{a.name}을(를) {a.pos}번째로 옮겼습니다:")
+    print_order(meta)
+
+
 LAST_ERR = None   # 마지막 read_usage 실패 이유: "auth"(로그인 만료) / "other"(네트워크 등)
 
 
@@ -740,6 +902,20 @@ def fmt_reset(r):
     return r.astimezone().strftime("%m/%d %H:%M") if r else "-"
 
 
+# 터미널일 때만 색칠 (NO_COLOR 환경변수가 있으면 끔)
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+WINDOW_COLORS = (("weekly", "36"), ("five hour", "35"), ("5 hour", "35"))   # 주간=청록, 5시간=자주
+
+
+def paint(text, code):
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR and code else text
+
+
+def window_color(label):
+    low = label.lower()
+    return next((c for k, c in WINDOW_COLORS if k in low), None)
+
+
 def print_usage(rows, name=None):
     if rows is None:
         if LAST_ERR == "auth":
@@ -748,7 +924,8 @@ def print_usage(rows, name=None):
             print("  확인 실패 (네트워크 문제일 수 있습니다. 잠시 후 다시 시도하세요)")
         return
     for cat, lab, pct, reset in rows:
-        print(f"  {cat:24} {lab:28} {pct:3d}%  리셋 {fmt_reset(reset)}")
+        c = window_color(lab)   # 같은 색 = 같은 종류의 한도 (정렬은 색 입히기 전에 맞춤)
+        print(f"  {cat:24} {paint(f'{lab:28}', c)} {paint(f'{pct:3d}%', c)}  리셋 {fmt_reset(reset)}")
 
 
 def cmd_usage(a):
@@ -984,6 +1161,11 @@ def main():
     s = sp.add_parser("_follow"); s.add_argument("name"); s.set_defaults(f=cmd_follow)
     s = sp.add_parser("clear"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_clear)
     s = sp.add_parser("remove"); s.add_argument("name"); s.set_defaults(f=cmd_remove)
+    s = sp.add_parser("order", help="전환 순서 바꾸기 화면 (BIOS 부팅 순서처럼 ↑↓, +/-)")
+    s.add_argument("names", nargs="*", help="화면 없이 바로 지정: 적은 순서대로 앞에 두고 빠진 계정은 뒤로")
+    s.add_argument("--show", action="store_true", help="편집 화면 없이 순서만 보기"); s.set_defaults(f=cmd_order)
+    s = sp.add_parser("move", help="계정 하나를 N번째로 옮기기")
+    s.add_argument("name"); s.add_argument("pos", type=int, metavar="N"); s.set_defaults(f=cmd_move)
     s = sp.add_parser("login", help="격리된 환경에서 계정 로그인(추가/다시 로그인)")
     s.add_argument("name"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_login)
     s = sp.add_parser("usage"); s.add_argument("--all", action="store_true", help="저장된 계정 전부 확인")
