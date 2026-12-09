@@ -222,6 +222,7 @@ ag-switch rename 폴드1 업무용
 
 - 숫자는 **남은** 한도입니다 (100% = 하나도 안 씀).
 - 터미널에서는 **주간(Weekly) 한도는 청록색, 5시간(Five Hour) 한도는 자주색**으로 칠해서 구분합니다.
+  남은 한도가 **0%**이면 그 숫자만 **빨간 굵은 글씨**로 표시합니다.
   색이 싫으면 `NO_COLOR=1`을 설정하세요. 파이프나 파일로 보낼 때는 자동으로 색을 뺍니다.
 - `리셋`은 그 한도가 다시 채워지는 시각(내 PC 시간대)입니다. `-`는 아직 안 써서 리셋 예정이 없다는 뜻입니다.
 - 내부적으로 `agy usage`를 실행해서 보기 좋게 정리한 것입니다.
@@ -385,25 +386,54 @@ systemctl --user disable --now ag-switch-watch   # 끄기
 [2026-12-04 00:40] 폴드1: 한도가 풀려서 다시 로테이션에 넣음
 ```
 
+### 자동 전환 주기 바꾸기: `ag-switch interval 분`
+
+감시가 지금 계정의 한도를 확인하는(그래서 부족하면 자동 전환하는) 간격입니다. 기본 10분.
+
+```bash
+ag-switch interval        # 지금 주기 보기
+ag-switch interval 5      # 5분마다 확인 (1~1440분)
+```
+
+설정은 `~/.local/share/ag-switch/config.json`에 저장되고, **실행 중인 감시에도 30초 안에 반영**됩니다
+(서비스 재시작 필요 없음). 아래처럼 서비스의 `ExecStart=`에 `--interval`을 직접 적었다면 그 값이 우선합니다.
+
 ### 감시 옵션 바꾸기
+
+자동 감시는 systemd 서비스가 `ag-switch watch` 명령을 대신 실행하는 것입니다. 그래서 감시 옵션은
+**서비스 파일의 `ExecStart=` 줄(실제로 실행되는 명령)** 뒤에 붙여서 바꿉니다. (주기만 바꿀 거라면
+위의 `ag-switch interval 분`이 더 간단합니다.)
+
+**1. 서비스 파일 열기**
 
 ```bash
 systemctl --user edit --full ag-switch-watch
 ```
 
-열린 파일에서 `ExecStart=` 줄 끝에 옵션을 붙이고 저장하면 됩니다. 예:
+> `--full`은 ag-switch 옵션이 아니라 **systemctl 옵션**입니다. 서비스 파일 전체를 편집기(보통 nano)로
+> 열어 줍니다. 빼고 실행하면 빈 덧붙임 파일이 열려서 `ExecStart=` 줄이 보이지 않습니다.
+
+**2. `ExecStart=` 줄 끝에 아래 표의 옵션을 붙이고 저장** (nano: Ctrl+O, Enter, Ctrl+X)
 
 ```ini
-ExecStart=%h/.local/bin/ag-switch watch --interval 5 --only Claude
+# 바꾸기 전
+ExecStart=%h/.local/bin/ag-switch watch
+# 바꾼 후 (예: 3% 이하에서 전환, Claude 한도 감시)
+ExecStart=%h/.local/bin/ag-switch watch --threshold 3 --only Claude
 ```
+
+**3. 감시 다시 시작** (저장만 하면 적용되지 않습니다)
 
 ```bash
 systemctl --user restart ag-switch-watch
+journalctl --user -u ag-switch-watch -n 3    # 첫 줄 "한도 감시 시작: ..."에서 바뀐 옵션 확인
 ```
+
+`ag-switch watch`에 붙일 수 있는 옵션:
 
 | 옵션 | 뜻 | 기본값 |
 |---|---|---|
-| `--interval 분` | 지금 계정의 한도를 확인하는 간격 | 10 |
+| `--interval 분` | 지금 계정의 한도를 확인하는 간격 (적으면 `ag-switch interval` 설정보다 우선) | `ag-switch interval` 값 (10) |
 | `--threshold 퍼센트` | 남은 한도가 이 값 이하이면 전환 | 5 |
 | `--only 분류` | 감시할 분류. 예: `--only Claude`. 여러 번 지정 가능 | Gemini |
 | `--all-models` | 분류 상관없이 어느 한도든 부족하면 전환 | 끔 |
@@ -480,6 +510,7 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | `ag-switch order` | 전환 순서 바꾸기 화면 (↑↓ 선택, +/- 옮기기, F10 저장) |
 | `ag-switch order 이름…` / `order --show` | 화면 없이 순서 지정 (안 적은 계정은 뒤로) / 순서만 보기 |
 | `ag-switch move 이름 N` | 계정 하나를 N번째로 옮기기 |
+| `ag-switch interval [분]` | 자동 감시(전환) 주기 보기/바꾸기 (실행 중인 감시에 바로 반영) |
 | `ag-switch watch [옵션]` | 한도 감시 (보통은 systemctl로 켬) |
 
 `use`, `next`, `clear`, `login`은 확인 질문을 건너뛰는 `-y` 옵션이 있습니다.
@@ -491,6 +522,7 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | 계정별 로그인 정보 사본 | 시스템 키링 (`ag-switch: Antigravity account '이름'` 항목) |
 | 계정 이름·이메일·전환 순서 (비밀값 없음) | `~/.local/share/ag-switch/accounts.json` |
 | 감시 상태 (한도 부족 기록, 마지막 확인 시각) | `~/.local/share/ag-switch/watch_state.json` |
+| 설정 (자동 감시 주기) | `~/.local/share/ag-switch/config.json` |
 | 전환 후 백그라운드 작업 기록 | `~/.local/share/ag-switch/follow.log` |
 
 `seahorse`(암호와 키) 앱에서 키링 항목을 직접 확인하거나 지울 수 있습니다.

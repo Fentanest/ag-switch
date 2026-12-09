@@ -16,6 +16,7 @@
   ag-switch move NAME N   NAME을 N번째로 옮기기
   ag-switch usage         현재 계정 남은 한도 (agy usage)
   ag-switch watch         주기적으로 한도 확인, 임계값 이하이면 알림(+전환 버튼)
+  ag-switch interval [분]  자동 감시(전환) 주기 보기/바꾸기 (감시 재시작 필요 없음)
 """
 import argparse, base64, contextlib, fcntl, json, os, shutil, signal, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
@@ -28,6 +29,8 @@ HOME = os.path.expanduser("~")
 DATA_DIR = os.path.join(HOME, ".local/share/ag-switch")
 META = os.path.join(DATA_DIR, "accounts.json")
 STATE = os.path.join(DATA_DIR, "watch_state.json")
+CONFIG = os.path.join(DATA_DIR, "config.json")
+DEFAULT_INTERVAL = 10   # 분
 # 설치 위치가 다르면 환경변수로 지정: AG_SWITCH_AGY, AG_SWITCH_APP
 AGY = os.environ.get("AG_SWITCH_AGY") or shutil.which("agy") or os.path.join(HOME, ".local/bin/agy")
 APP = os.environ.get("AG_SWITCH_APP") or "/opt/Antigravity/antigravity"
@@ -457,7 +460,8 @@ def cmd_status(a):
 
     act = subprocess.run(["systemctl", "--user", "is-active", "ag-switch-watch"],
                          capture_output=True, text=True).stdout.strip()
-    print(f"\n자동 감시: {'켜짐' if act == 'active' else '꺼짐 (켜기: systemctl --user enable --now ag-switch-watch)'}")
+    iv = watch_unit_interval() or config_interval()
+    print(f"\n자동 감시: {f'켜짐 ({iv}분마다 확인, 바꾸기: ag-switch interval 분)' if act == 'active' else '꺼짐 (켜기: systemctl --user enable --now ag-switch-watch)'}")
     print(f"키링 지연 대비(guard): {'켜짐' if guard_active() else '꺼짐 (켜기: ag-switch guard on)'}")
     if os.path.exists(KEYRING_MARKER):
         print(f"⚠ agy가 키링을 건너뛰는 중 → 새 agy가 로그인을 요구합니다. 해결: ag-switch guard on (또는 rm {KEYRING_MARKER})")
@@ -969,7 +973,9 @@ def print_usage(rows, name=None):
         return
     for cat, lab, pct, reset in rows:
         c = window_color(lab)   # 같은 색 = 같은 종류의 한도 (정렬은 색 입히기 전에 맞춤)
-        print(f"  {cat:24} {paint(f'{lab:28}', c)} {paint(f'{pct:3d}%', c)}  리셋 {fmt_reset(reset)}")
+        # 다 쓴 한도(0%)는 숫자만 빨간 굵은 글씨로 (앞 칸 맞춤 공백은 색 밖에)
+        p = f"  {paint('0%', '1;31')}" if pct == 0 else paint(f'{pct:3d}%', c)
+        print(f"  {cat:24} {paint(f'{lab:28}', c)} {p}  리셋 {fmt_reset(reset)}")
 
 
 def cmd_usage(a):
@@ -1085,13 +1091,82 @@ def keepalive(meta, st, hours, cur):
     save_state(st)
 
 
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(c):
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(c, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG)
+
+
+def config_interval():
+    """'ag-switch interval'로 저장한 감시 주기(분). 없거나 잘못됐으면 기본값"""
+    v = load_config().get("interval")
+    return v if isinstance(v, int) and 1 <= v <= 1440 else DEFAULT_INTERVAL
+
+
+def watch_interval(a):
+    """watch --interval을 직접 줬으면 그 값, 아니면 저장된 설정(매번 다시 읽어 바로 반영)"""
+    return a.interval if a.interval else config_interval()
+
+
+def watch_unit_interval():
+    """감시 서비스 ExecStart에 --interval이 직접 적혀 있으면 그 값(설정보다 우선)"""
+    for d in (UNIT_DST, "/etc/systemd/user"):
+        try:
+            with open(os.path.join(d, "ag-switch-watch.service")) as f:
+                for line in f:
+                    if line.strip().startswith("ExecStart=") and "--interval" in line:
+                        return line.split("--interval", 1)[1].replace("=", " ").split()[0]
+        except (OSError, IndexError):
+            continue
+    return None
+
+
+def cmd_interval(a):
+    if a.minutes is None:
+        print(f"자동 감시(전환) 주기: {config_interval()}분마다 한도 확인"
+              + ("" if "interval" in load_config() else " (기본값)"))
+        print("바꾸기: ag-switch interval 분   (예: ag-switch interval 5)")
+    else:
+        if not 1 <= a.minutes <= 1440:
+            die("주기는 1~1440분 사이로 적으세요.")
+        c = load_config()
+        c["interval"] = a.minutes
+        save_config(c)
+        print(f"자동 감시(전환) 주기를 {a.minutes}분으로 바꿨습니다. 실행 중인 감시에도 30초 안에 반영됩니다.")
+    u = watch_unit_interval()
+    if u:
+        print(f"⚠ 감시 서비스에 '--interval {u}'이(가) 직접 적혀 있어 그 값이 우선합니다. "
+              "이 설정을 쓰려면 'systemctl --user edit --full ag-switch-watch'에서 --interval을 지우세요.")
+
+
+def watch_sleep(a):
+    """다음 확인까지 기다린다. 기다리는 동안 주기 설정이 바뀌면 바로 반영(30초마다 다시 읽음)."""
+    start = time.time()
+    while True:
+        left = watch_interval(a) * 60 - (time.time() - start)
+        if left <= 0:
+            return
+        time.sleep(min(30, left))
+
+
 def cmd_watch(a):
     if a.all_models:
         a.only = None
     elif not a.only:
         a.only = ["Gemini"]
     only = [s.lower() for s in (a.only or [])]
-    print(f"한도 감시 시작: {a.interval}분마다, 남은 한도 {a.threshold}% 이하이면 "
+    print(f"한도 감시 시작: {watch_interval(a)}분마다"
+          + ("" if a.interval else " ('ag-switch interval'로 변경 가능)") + f", 남은 한도 {a.threshold}% 이하이면 "
           + ("자동 전환" if a.auto else "알림")
           + (f" (대상: {', '.join(a.only)})" if only else "") + ". 끄려면 Ctrl+C", flush=True)
     while True:
@@ -1109,7 +1184,7 @@ def cmd_watch(a):
                     save_state(st)
                     print(f"[{now_str()}] {cur} 수동 고정 중 ({fmt_reset(datetime.fromisoformat(h['until']))}까지), 자동 전환 쉼",
                           flush=True)
-                time.sleep(a.interval * 60)
+                watch_sleep(a)
                 continue
             cur_rows = probe_usage(cur) if cur else read_usage()
             if cur_rows is None and LAST_ERR == "auth" and cur:
@@ -1123,7 +1198,7 @@ def cmd_watch(a):
                 print(f"[{now_str()}] {cur}: 로그인 만료", flush=True)
                 if nxt and a.auto:
                     switch_to(nxt, yes=True)
-                time.sleep(a.interval * 60)
+                watch_sleep(a)
                 continue
             if cur_rows is None:
                 raise RuntimeError("현재 계정 한도 확인 실패 (네트워크 문제일 수 있음)")
@@ -1179,7 +1254,7 @@ def cmd_watch(a):
                     print(f"[{now_str()}] 모든 계정 한도 부족, 전환 안 함", flush=True)
         except (Exception, SystemExit) as e:   # 전환 실패해도 감시는 계속
             print(f"[{now_str()}] 확인/전환 실패: {e}", file=sys.stderr, flush=True)
-        time.sleep(a.interval * 60)
+        watch_sleep(a)
 
 
 def main():
@@ -1216,8 +1291,12 @@ def main():
     s.add_argument("name"); s.add_argument("-y", "--yes", action="store_true"); s.set_defaults(f=cmd_login)
     s = sp.add_parser("usage"); s.add_argument("--all", action="store_true", help="저장된 계정 전부 확인")
     s.set_defaults(f=cmd_usage)
+    s = sp.add_parser("interval", help="자동 감시(전환) 주기 보기/바꾸기 (분)")
+    s.add_argument("minutes", type=int, nargs="?", help="확인 간격(분), 1~1440. 없으면 지금 값 보기")
+    s.set_defaults(f=cmd_interval)
     s = sp.add_parser("watch")
-    s.add_argument("--interval", type=int, default=10, help="확인 간격(분), 기본 10")
+    s.add_argument("--interval", type=int, default=None,
+                   help="확인 간격(분). 안 주면 'ag-switch interval'로 저장한 값(기본 10)")
     s.add_argument("--threshold", type=int, default=5, help="이 %% 이하이면 알림, 기본 5")
     s.add_argument("--only", action="append",
                    help="감시할 분류 (기본: Gemini). 예: --only Claude. 여러 번 지정 가능")
