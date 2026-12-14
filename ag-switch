@@ -713,6 +713,7 @@ def guard_plist():
               'echo "$(date "+%Y-%m-%d %H:%M:%S") removed agy keyring marker: $(cat "$f" 2>/dev/null)"; rm -f "$f"')
     return {"Label": GUARD_LABEL, "ProgramArguments": ["/bin/sh", "-c", script],
             "WatchPaths": [cache], "RunAtLoad": True,
+            "ThrottleInterval": 1,   # 기본 10초: 연달아 생기면 그만큼 늦게 지워진다
             "StandardOutPath": GUARD_LOG, "StandardErrorPath": GUARD_LOG}
 
 
@@ -870,10 +871,8 @@ def cmd_login(a):
         if not a.yes and sys.stdin.isatty():
             input("준비되면 Enter를 누르세요...")
         subprocess.run([AGY], env=env, cwd=home)
-        try:
-            with open(iso_token_path(home)) as f:
-                token = f.read()
-        except OSError:
+        token = iso_token_read(home)
+        if not token:
             die("로그인이 완료되지 않았습니다. 다시 시도하세요.")
         email = live_email(token)
         if not email:
@@ -1176,6 +1175,21 @@ def iso_token_path(home):
     return os.path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token")
 
 
+def iso_token_read(home):
+    """격리 실행한 agy가 남긴 토큰. 통합 로그인(unified)을 쓰는 agy는 위 파일을 읽기만 하고,
+    로그인·갱신한 토큰은 '-unified'가 붙은 파일에 쓴다. 있으면 그쪽이 최신. 없으면 None
+    (macOS agy 1.5.30에서 확인. 리눅스 agy 1.5.30은 '-unified'를 만들지 않고 위 파일에 다시 쓴다)"""
+    for p in (iso_token_path(home) + "-unified", iso_token_path(home)):
+        try:
+            with open(p) as f:
+                tok = f.read()
+        except OSError:
+            continue
+        if tok.strip():
+            return tok
+    return None
+
+
 def probe_usage(name):
     """저장된 계정 NAME의 한도를 확인. 실패하면 None.
 
@@ -1211,14 +1225,10 @@ def _probe_isolated(name, meta):
                "LANG": os.environ.get("LANG", "C.UTF-8"), "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
         rows = read_usage(env=env, cwd=home)
         # 확인하면서 agy가 토큰을 갱신했으면 저장본에 반영
-        try:
-            with open(tok) as f:
-                new = f.read()
-            if new != token_json(snap["keyring"]) and live_email(new) == email:
-                snap["keyring"] = keyring_value(new)
-                snap_store(name, snap)
-        except OSError:
-            pass
+        new = iso_token_read(home)
+        if new and new != token_json(snap["keyring"]) and live_email(new) == email:
+            snap["keyring"] = keyring_value(new)
+            snap_store(name, snap)
         return rows
     finally:
         shutil.rmtree(home, ignore_errors=True)
