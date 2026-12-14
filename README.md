@@ -1,11 +1,12 @@
 # ag-switch
 
-여러 개의 Antigravity 계정을 **로그아웃·로그인 없이 명령어 한 줄로 바꿔 쓰는** 리눅스용 도구입니다.
+여러 개의 Antigravity 계정을 **로그아웃·로그인 없이 명령어 한 줄로 바꿔 쓰는** 리눅스·macOS용 도구입니다.
+(macOS 지원은 새로 추가돼 아직 시험 중입니다. [macOS에서 쓰기](#macos에서-쓰기) 참고)
 남은 한도(5시간·주간)를 10분마다 확인하다가 거의 다 쓰면 **다음 계정으로 자동으로 바꿉니다.**
 
 - 대상: Antigravity **데스크톱 앱**과 **`agy` CLI**. 두 프로그램은 로그인 정보를 함께 쓰기 때문에 한 번에 바뀝니다.
 - IDE(`antigravity-ide`)는 대상이 아닙니다.
-- 로그인 정보는 **내 PC의 시스템 키링 안에만** 저장됩니다. 외부 서버나 프록시를 쓰지 않습니다.
+- 로그인 정보는 **내 PC의 시스템 키링(macOS는 Keychain) 안에만** 저장됩니다. 외부 서버나 프록시를 쓰지 않습니다.
 - Paseo로 띄운 Antigravity 에이전트는 **대화를 유지한 채** 새 계정으로 재시작합니다.
 
 > Google과 무관한 비공식 도구입니다. **본인이 정당하게 가진 계정끼리** 전환하는 용도로만 쓰세요.
@@ -15,6 +16,7 @@
 
 1. [어떻게 동작하나요?](#어떻게-동작하나요)
 2. [설치](#설치)
+   - [macOS에서 쓰기](#macos에서-쓰기)
 3. [처음 설정: 계정 등록](#처음-설정-계정-등록)
 4. [지금 상태 보기](#지금-상태-보기-ag-switch-status)
 5. [사용량 조회](#사용량-조회)
@@ -90,6 +92,27 @@ ag-switch list
 
 `command not found`가 나오면 `~/.local/bin`이 PATH에 없는 것입니다. 터미널을 새로 열거나
 `~/.bashrc`에 `export PATH="$HOME/.local/bin:$PATH"`를 추가하세요.
+
+## macOS에서 쓰기
+
+설치와 사용법은 리눅스와 같습니다(`git clone` 후 `./install.sh`). 필요한 것은 기본 `python3`
+(없으면 `xcode-select --install`)뿐이고, 추가 패키지는 없습니다. 다른 점:
+
+| | 리눅스 | macOS |
+|---|---|---|
+| 로그인 정보 위치 | GNOME 키링 `gemini` / `antigravity` | 로그인 Keychain `gemini` / `antigravity-unified` (없으면 `antigravity`) |
+| 계정 사본 | 키링 `ag-switch: Antigravity account '이름'` | Keychain 서비스 `ag-switch`, 계정 `이름` |
+| 자동 감시·guard | systemd 유저 서비스 | launchd 에이전트 (`~/Library/LaunchAgents/com.ag-switch.*.plist`) |
+| 감시 기록 | `journalctl --user -u ag-switch-watch` | `~/Library/Logs/ag-switch/watch.log` |
+| 알림 | `notify-send` | macOS 알림 / 버튼이 필요하면 대화상자 |
+| 앱 경로 | `/opt/Antigravity/antigravity` | `/Applications/Antigravity.app` (`AG_SWITCH_APP`로 변경) |
+
+- 감시 켜기/끄기는 두 운영체제 모두 `ag-switch service on|off|restart`로 합니다.
+- **SSH로 접속한 터미널에서는 Keychain이 잠겨 있어 쓸 수 없습니다.** 맥 화면의 터미널에서 실행하세요.
+  (agy도 SSH 접속에서는 Keychain 대신 파일에 로그인을 저장합니다.)
+- agy는 `/usr/bin/security`로 Keychain을 쓰고, ag-switch도 같은 도구를 쓰므로 권한 창이 뜨지 않는 것이 정상입니다.
+  뜬다면 "항상 허용"을 누르세요.
+- Keychain에 값을 쓸 때 값이 아주 잠깐 `security` 명령의 인자로 넘어갑니다(`security -i`는 긴 값을 잘라서 못 씀).
 
 ## 처음 설정: 계정 등록
 
@@ -347,7 +370,8 @@ Paseo가 설치돼 있지 않으면 재시작 단계만 빠지고 나머지는 �
 ### 켜기
 
 ```bash
-systemctl --user enable --now ag-switch-watch
+ag-switch service on        # 리눅스: systemctl --user enable --now ag-switch-watch 와 같음
+                            # macOS: launchd 에이전트 등록
 ```
 
 ### 무엇을 하나요?
@@ -525,6 +549,7 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | `ag-switch order 이름…` / `order --show` | 화면 없이 순서 지정 (안 적은 계정은 뒤로) / 순서만 보기 |
 | `ag-switch move 이름 N` | 계정 하나를 N번째로 옮기기 |
 | `ag-switch interval [분]` | 자동 감시(전환) 주기 보기/바꾸기 (실행 중인 감시에 바로 반영) |
+| `ag-switch service [on\|off\|restart]` | 자동 감시 켜기/끄기/재시작 (리눅스 systemd, macOS launchd) |
 | `ag-switch threshold [%]` | 남은 한도가 몇 % 이하일 때 전환할지 보기/바꾸기 (0 = 다 썼을 때만) |
 | `ag-switch watch [옵션]` | 한도 감시 (보통은 systemctl로 켬) |
 
@@ -537,10 +562,10 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | 계정별 로그인 정보 사본 | 시스템 키링 (`ag-switch: Antigravity account '이름'` 항목) |
 | 계정 이름·이메일·전환 순서 (비밀값 없음) | `~/.local/share/ag-switch/accounts.json` |
 | 감시 상태 (한도 부족 기록, 마지막 확인 시각) | `~/.local/share/ag-switch/watch_state.json` |
-| 설정 (자동 감시 주기) | `~/.local/share/ag-switch/config.json` |
+| 설정 (자동 감시 주기, 전환 기준) | `~/.local/share/ag-switch/config.json` |
 | 전환 후 백그라운드 작업 기록 | `~/.local/share/ag-switch/follow.log` |
 
-`seahorse`(암호와 키) 앱에서 키링 항목을 직접 확인하거나 지울 수 있습니다.
+`seahorse`(암호와 키) 앱에서 키링 항목을 직접 확인하거나 지울 수 있습니다. macOS는 "키체인 접근" 앱에서 볼 수 있습니다.
 
 ## 문제 해결
 

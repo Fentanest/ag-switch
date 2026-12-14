@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""ag-switch: Antigravity 데스크톱 앱 + agy CLI 계정 전환기 (로컬 전용).
+"""ag-switch: Antigravity 데스크톱 앱 + agy CLI 계정 전환기 (로컬 전용, Linux/macOS).
 
-앱과 agy는 시스템 키링의 항목 하나(service=gemini, username=antigravity)에
-로그인 정보를 함께 저장한다. 이 도구는 그 항목을 계정별로 키링 안에 따로
-보관해 두었다가 바꿔 끼운다. 비밀값은 키링 밖(디스크 평문)에 저장하지 않는다.
+앱과 agy는 시스템 키링의 항목 하나에 로그인 정보를 함께 저장한다
+(Linux: GNOME 키링 service=gemini, username=antigravity /
+ macOS: 로그인 Keychain service=gemini, account=antigravity-unified).
+이 도구는 그 항목을 계정별로 키링 안에 따로 보관해 두었다가 바꿔 끼운다.
+비밀값은 키링 밖(디스크 평문)에 저장하지 않는다.
 
   ag-switch save NAME     지금 로그인된 계정을 NAME으로 저장
   ag-switch list          저장된 계정 목록 (* = 현재)
@@ -18,13 +20,16 @@
   ag-switch watch         주기적으로 한도 확인, 임계값 이하이면 알림(+전환 버튼)
   ag-switch interval [분]  자동 감시(전환) 주기 보기/바꾸기 (감시 재시작 필요 없음)
   ag-switch threshold [%]  남은 한도가 몇 % 이하일 때 전환할지 보기/바꾸기 (0이면 다 썼을 때만)
+  ag-switch service [on|off|restart]  자동 감시 켜기/끄기 (Linux: systemd, macOS: launchd)
 """
 import argparse, base64, contextlib, fcntl, json, os, shutil, signal, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
 
-import gi
-gi.require_version("Secret", "1")
-from gi.repository import Secret
+IS_MAC = sys.platform == "darwin"
+if not IS_MAC:
+    import gi
+    gi.require_version("Secret", "1")
+    from gi.repository import Secret
 
 HOME = os.path.expanduser("~")
 DATA_DIR = os.path.join(HOME, ".local/share/ag-switch")
@@ -35,26 +40,49 @@ DEFAULT_INTERVAL = 10   # 분
 DEFAULT_THRESHOLD = 5   # %
 # 설치 위치가 다르면 환경변수로 지정: AG_SWITCH_AGY, AG_SWITCH_APP
 AGY = os.environ.get("AG_SWITCH_AGY") or shutil.which("agy") or os.path.join(HOME, ".local/bin/agy")
-APP = os.environ.get("AG_SWITCH_APP") or "/opt/Antigravity/antigravity"
-APP_DIR = os.path.dirname(APP) + "/"
+if IS_MAC:
+    APP = os.environ.get("AG_SWITCH_APP") or "/Applications/Antigravity.app"
+    APP_DIR = APP.rstrip("/") + "/Contents/"
+    SCOPE_REL = "Library/Application Support/antigravity/credential-user-scope"
+else:
+    APP = os.environ.get("AG_SWITCH_APP") or "/opt/Antigravity/antigravity"
+    APP_DIR = os.path.dirname(APP) + "/"
+    SCOPE_REL = ".config/antigravity/credential-user-scope"
 PASEO = os.environ.get("AG_SWITCH_PASEO") or shutil.which("paseo") or os.path.join(HOME, ".local/bin/paseo")
 FOLLOW_LOG = os.path.join(DATA_DIR, "follow.log")
-EXTRA_FILES = [os.path.join(HOME, ".config/antigravity/credential-user-scope")]
+EXTRA_FILES = [os.path.join(HOME, SCOPE_REL)]
 # agy는 키링 저장이 5초를 넘기면 이 파일을 만들고 1시간 동안 키링을 읽지 않는다(→ "로그인하세요").
 KEYRING_MARKER = os.path.join(HOME, ".gemini/antigravity-cli/cache/antigravity-keyring-unavailable")
 GUARD_PATH_UNIT = "ag-switch-keyring-guard.path"
 GUARD_UNITS = [GUARD_PATH_UNIT, "ag-switch-keyring-guard.service"]
 UNIT_SRC = os.path.join(os.path.dirname(os.path.realpath(__file__)), "systemd")
 UNIT_DST = os.path.join(HOME, ".config/systemd/user")
+# macOS: systemd 대신 launchd 에이전트
+LA_DIR = os.path.join(HOME, "Library/LaunchAgents")
+WATCH_LABEL = "com.ag-switch.watch"
+GUARD_LABEL = "com.ag-switch.keyring-guard"
+MAC_LOG_DIR = os.path.join(HOME, "Library/Logs/ag-switch")
+WATCH_LOG = os.path.join(MAC_LOG_DIR, "watch.log")
+GUARD_LOG = os.path.join(MAC_LOG_DIR, "guard.log")
 
-LIVE_SCHEMA = Secret.Schema.new(
-    "org.freedesktop.Secret.Generic", Secret.SchemaFlags.NONE,
-    {"service": Secret.SchemaAttributeType.STRING, "username": Secret.SchemaAttributeType.STRING})
-LIVE_ATTRS = {"service": "gemini", "username": "antigravity"}
-LIVE_LABEL = "Password for 'antigravity' on 'gemini'"
-SNAP_SCHEMA = Secret.Schema.new(
-    "org.agswitch.Snapshot", Secret.SchemaFlags.NONE,
-    {"account": Secret.SchemaAttributeType.STRING})
+if IS_MAC:
+    # agy(go-keyring)는 /usr/bin/security로 Keychain을 읽고 쓴다. 같은 도구를 쓰면 접근 권한도 같다.
+    SECURITY = "/usr/bin/security"
+    KEYCHAIN = os.environ.get("AG_SWITCH_KEYCHAIN")   # 시험용: 다른 Keychain 파일
+    LIVE_SERVICE = "gemini"
+    # 로그인 항목 계정 이름. 버전/설치에 따라 다를 수 있어 있는 쪽을 쓴다(앞쪽 우선)
+    LIVE_ACCOUNTS = [os.environ["AG_SWITCH_LIVE_ACCOUNT"]] if os.environ.get("AG_SWITCH_LIVE_ACCOUNT") \
+        else ["antigravity-unified", "antigravity"]
+    SNAP_SERVICE = "ag-switch"
+else:
+    LIVE_SCHEMA = Secret.Schema.new(
+        "org.freedesktop.Secret.Generic", Secret.SchemaFlags.NONE,
+        {"service": Secret.SchemaAttributeType.STRING, "username": Secret.SchemaAttributeType.STRING})
+    LIVE_ATTRS = {"service": "gemini", "username": "antigravity"}
+    LIVE_LABEL = "Password for 'antigravity' on 'gemini'"
+    SNAP_SCHEMA = Secret.Schema.new(
+        "org.agswitch.Snapshot", Secret.SchemaFlags.NONE,
+        {"account": Secret.SchemaAttributeType.STRING})
 
 
 def die(msg):
@@ -92,8 +120,109 @@ def keyring_lock():
 
 
 # ---------- 키링 ----------
-def live_get():
-    return Secret.password_lookup_sync(LIVE_SCHEMA, LIVE_ATTRS, None)
+GK_B64, GK_HEX = "go-keyring-base64:", "go-keyring-encoded:"
+
+
+def token_json(raw):
+    """키링에 든 값 → agy 토큰 JSON 문자열. macOS의 go-keyring은 'go-keyring-base64:' 등을 앞에 붙여 저장한다."""
+    if raw and raw.startswith(GK_B64):
+        return base64.b64decode(raw[len(GK_B64):]).decode()
+    if raw and raw.startswith(GK_HEX):
+        return bytes.fromhex(raw[len(GK_HEX):]).decode()
+    return raw
+
+
+def keyring_value(tok):
+    """토큰 JSON → 키링에 넣을 값 (macOS는 agy와 같은 go-keyring 형식으로)"""
+    if IS_MAC and tok and not tok.startswith((GK_B64, GK_HEX)):
+        return GK_B64 + base64.b64encode(tok.encode()).decode()
+    return tok
+
+
+if IS_MAC:
+    def _sec(*args, check=True):
+        r = subprocess.run([SECURITY, *args, *([KEYCHAIN] if KEYCHAIN else [])],
+                           capture_output=True, text=True)
+        if r.returncode in (0, 44) or not check:   # 44 = 항목 없음
+            return r
+        if r.returncode == 36 or "interaction is not allowed" in r.stderr.lower():
+            die("Keychain이 잠겨 있어 읽을 수 없습니다. SSH 접속에서는 Keychain을 쓸 수 없으니, "
+                "맥 화면의 터미널에서 실행하세요. (또는 'security unlock-keychain' 후 다시)")
+        die(f"Keychain 명령 실패 ({args[0]}, 코드 {r.returncode}): {r.stderr.strip()}")
+
+    def kc_get(service, account):
+        r = _sec("find-generic-password", "-s", service, "-a", account, "-w")
+        if r.returncode == 44:
+            return None
+        out = r.stdout[:-1] if r.stdout.endswith("\n") else r.stdout
+        # 줄바꿈이나 ASCII 밖 글자가 든 값은 security가 16진수로 내준다
+        if out and len(out) % 2 == 0 and all(c in "0123456789abcdef" for c in out):
+            try:
+                dec = bytes.fromhex(out).decode()
+                if dec.startswith(("{", GK_B64, GK_HEX)):
+                    return dec
+            except ValueError:
+                pass
+        return out
+
+    def kc_set(service, account, label, value):
+        # 값은 명령 인자로 잠깐 넘어간다(security -i는 긴 값을 4096자에서 잘라서 못 씀).
+        # -U: 있으면 내용만 바꿈(접근 권한 목록 유지 → agy가 계속 읽을 수 있음)
+        r = _sec("add-generic-password", "-U", "-s", service, "-a", account, "-l", label, "-w", value)
+        return r.returncode == 0
+
+    def kc_del(service, account):
+        _sec("delete-generic-password", "-s", service, "-a", account)
+
+    def live_account():
+        """지금 쓰이는 로그인 항목의 계정 이름 (없으면 기본값)"""
+        for acct in LIVE_ACCOUNTS:
+            if _sec("find-generic-password", "-s", LIVE_SERVICE, "-a", acct).returncode == 0:
+                return acct
+        return LIVE_ACCOUNTS[0]
+
+    def live_get():
+        for acct in LIVE_ACCOUNTS:
+            v = kc_get(LIVE_SERVICE, acct)
+            if v:
+                return v
+        return None
+
+    def live_set(raw):
+        return kc_set(LIVE_SERVICE, live_account(), LIVE_SERVICE, keyring_value(raw))
+
+    def live_clear():
+        for acct in LIVE_ACCOUNTS:
+            kc_del(LIVE_SERVICE, acct)
+
+    def _snap_put(name, value):
+        return kc_set(SNAP_SERVICE, name, f"ag-switch: Antigravity account '{name}'", value)
+
+    def _snap_get(name):
+        return kc_get(SNAP_SERVICE, name)
+
+    def snap_clear(name):
+        kc_del(SNAP_SERVICE, name)
+else:
+    def live_get():
+        return Secret.password_lookup_sync(LIVE_SCHEMA, LIVE_ATTRS, None)
+
+    def live_set(raw):
+        return Secret.password_store_sync(LIVE_SCHEMA, LIVE_ATTRS, Secret.COLLECTION_DEFAULT,
+                                          LIVE_LABEL, raw, None)
+
+    def live_clear():
+        Secret.password_clear_sync(LIVE_SCHEMA, LIVE_ATTRS, None)
+
+    def _snap_put(name, value):
+        return Secret.password_store_sync(SNAP_SCHEMA, {"account": name}, Secret.COLLECTION_DEFAULT,
+                                          f"ag-switch: Antigravity account '{name}'", value, None)
+
+    def _snap_get(name):
+        return Secret.password_lookup_sync(SNAP_SCHEMA, {"account": name}, None)
+
+    def snap_clear(name):
+        Secret.password_clear_sync(SNAP_SCHEMA, {"account": name}, None)
 
 
 def live_email(raw=None):
@@ -101,7 +230,7 @@ def live_email(raw=None):
     if not raw:
         return None
     try:
-        return json.loads(raw).get("id_token_email")
+        return json.loads(token_json(raw)).get("id_token_email")
     except Exception:
         return None
 
@@ -119,21 +248,17 @@ def snapshot_current():
 
 
 def snap_store(name, snap):
-    ok = Secret.password_store_sync(SNAP_SCHEMA, {"account": name}, Secret.COLLECTION_DEFAULT,
-                                    f"ag-switch: Antigravity account '{name}'", json.dumps(snap), None)
-    if not ok:
+    if not _snap_put(name, json.dumps(snap)):
         die("키링에 저장하지 못했습니다.")
 
 
 def snap_load(name):
-    raw = Secret.password_lookup_sync(SNAP_SCHEMA, {"account": name}, None)
+    raw = _snap_get(name)
     return json.loads(raw) if raw else None
 
 
 def apply_snapshot(snap):
-    ok = Secret.password_store_sync(LIVE_SCHEMA, LIVE_ATTRS, Secret.COLLECTION_DEFAULT,
-                                    LIVE_LABEL, snap["keyring"], None)
-    if not ok:
+    if not live_set(snap["keyring"]):
         die("키링 로그인 항목을 쓰지 못했습니다.")
     for p in EXTRA_FILES:
         if p in snap.get("files", {}):
@@ -169,38 +294,69 @@ def now_str():
 
 
 # ---------- 프로세스 ----------
-def is_paseo_child(pid):
+def list_procs():
+    """[(pid, ppid, 실행 파일, argv)] — Linux는 /proc, macOS는 ps로.
+    macOS의 argv는 ps가 공백으로 이어 붙인 것을 다시 나눈 근사값이다."""
+    out = []
+    if IS_MAC:
+        r = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,comm="], capture_output=True, text=True)
+        exes = {}
+        for line in r.stdout.splitlines():
+            f = line.split(None, 2)
+            if len(f) == 3 and f[0].isdigit():
+                exes[int(f[0])] = (int(f[1]), f[2])
+        r = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            f = line.strip().split(None, 1)
+            if len(f) == 2 and f[0].isdigit() and int(f[0]) in exes:
+                ppid, exe = exes[int(f[0])]
+                args = f[1]
+                # 실행 파일 경로에 공백이 있을 수 있어(앱 번들) 경로 부분을 떼고 나머지를 나눈다
+                rest = args[len(exe):].split() if args.startswith(exe) else args.split()[1:]
+                out.append((int(f[0]), ppid, exe, [exe] + rest))
+        return out
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [x.decode(errors="replace") for x in f.read().split(b"\0")]
+            with open(f"/proc/{pid}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            continue
+        out.append((int(pid), ppid, argv[0], argv))
+    return out
+
+
+def pid_alive(pid):
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-        with open(f"/proc/{ppid}/comm") as f:
-            return "paseo" in f.read().lower()
-    except Exception:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        return True
 
 
 def antigravity_procs():
     """로그인 항목을 다시 쓸 수 있는 프로세스: 데스크톱 앱(+language_server), agy."""
     me = os.getpid()
+    procs = list_procs()
+    exe_of = {pid: exe for pid, _, exe, _ in procs}
     found = []
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit() or int(pid) == me:
-            continue
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                argv = f.read().split(b"\0")
-            exe = argv[0].decode(errors="replace")
-        except Exception:
+    for pid, ppid, exe, argv in procs:
+        if pid == me:
             continue
         if exe.startswith(APP_DIR):
             kind = "app"
-        elif exe == AGY or exe.endswith("/agy"):
-            if len(argv) > 1 and argv[1] == b"usage":
+        elif exe == AGY or exe.endswith("/agy") or exe == "agy":
+            if len(argv) > 1 and argv[1] == "usage":
                 continue
-            kind = "paseo-agy" if is_paseo_child(int(pid)) else "agy"
+            kind = "paseo-agy" if "paseo" in os.path.basename(exe_of.get(ppid, "")).lower() else "agy"
         else:
             continue
-        found.append((int(pid), kind, b" ".join(argv).decode(errors="replace")[:90]))
+        found.append((pid, kind, " ".join(argv)[:90]))
     return found
 
 
@@ -212,17 +368,18 @@ def stop_procs(procs, timeout=15):
             pass
     deadline = time.time() + timeout
     while time.time() < deadline:
-        alive = [p for p in procs if os.path.exists(f"/proc/{p[0]}")]
+        alive = [p for p in procs if pid_alive(p[0])]
         if not alive:
             return []
         time.sleep(0.5)
-    return [p for p in procs if os.path.exists(f"/proc/{p[0]}")]
+    return [p for p in procs if pid_alive(p[0])]
 
 
 def spawn_detached(cmd, log_path=None):
     """감시 서비스(systemd) 안에서 띄운 프로세스는 서비스가 재시작될 때 같이 꺼진다.
-    그래서 systemd 아래에서는 systemd-run으로 서비스 밖에 따로 띄운다."""
-    if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+    그래서 systemd 아래에서는 systemd-run으로 서비스 밖에 따로 띄운다.
+    (macOS launchd는 plist의 AbandonProcessGroup + 새 세션으로 같은 효과)"""
+    if not IS_MAC and os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
         cmd = ["systemd-run", "--user", "--collect", "--quiet"] + cmd
         out = subprocess.DEVNULL
         if log_path:   # systemd-run 아래에서는 출력이 저널로 가므로 셸로 파일에 붙인다
@@ -335,7 +492,7 @@ def switch_to(name, yes=False, relaunch=None, dry_run=False):
         spawn_detached([sys.executable, os.path.realpath(__file__), "_follow", name], FOLLOW_LOG)
         print(f"남은 작업(Paseo 재시작, 키링 지키기)은 백그라운드에서 진행합니다 (로그: {FOLLOW_LOG})")
     if relaunch if relaunch is not None else bool(app):
-        spawn_detached([APP])
+        spawn_detached(["open", "-a", APP] if IS_MAC else [APP])
         print("데스크톱 앱을 다시 실행했습니다.")
     return True
 
@@ -378,7 +535,7 @@ def cmd_follow(a):
             else:
                 log(f"건너뜀(종료/보관됨): {pending[aid]}")
             del pending[aid]
-        alive = [p for p in old_pids if os.path.exists(f"/proc/{p}")]
+        alive = [p for p in old_pids if pid_alive(p)]
         if not pending and not alive:
             log("완료: 이전 계정으로 돌던 agy가 모두 정리됨")
             return
@@ -460,11 +617,9 @@ def cmd_status(a):
     if not a.quick:
         print_usage(probe_usage(cur) if cur else read_usage(), cur)
 
-    act = subprocess.run(["systemctl", "--user", "is-active", "ag-switch-watch"],
-                         capture_output=True, text=True).stdout.strip()
     iv = watch_unit_arg("--interval") or config_interval()
     th = watch_unit_arg("--threshold") or config_threshold()
-    print(f"\n자동 감시: {f'켜짐 ({iv}분마다 확인, 남은 한도 {th}% 이하이면 전환 / 바꾸기: ag-switch interval, threshold)' if act == 'active' else '꺼짐 (켜기: systemctl --user enable --now ag-switch-watch)'}")
+    print(f"\n자동 감시: {f'켜짐 ({iv}분마다 확인, 남은 한도 {th}% 이하이면 전환 / 바꾸기: ag-switch interval, threshold)' if watch_active() else '꺼짐 (켜기: ag-switch service on)'}")
     print(f"키링 지연 대비(guard): {'켜짐' if guard_active() else '꺼짐 (켜기: ag-switch guard on)'}")
     if os.path.exists(KEYRING_MARKER):
         print(f"⚠ agy가 키링을 건너뛰는 중 → 새 agy가 로그인을 요구합니다. 해결: ag-switch guard on (또는 rm {KEYRING_MARKER})")
@@ -489,30 +644,143 @@ def cmd_status(a):
 
 def follower_running():
     """전환 후 백그라운드 작업(_follow)이 돌고 있는지"""
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit():
-            continue
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                argv = f.read().split(b"\0")
-        except OSError:
-            continue
-        if b"_follow" in argv and any(x.endswith(b"ag-switch") for x in argv):
-            return True
-    return False
+    return any("_follow" in argv and any(x.endswith("ag-switch") for x in argv)
+               for _, _, _, argv in list_procs())
 
 
+# ---------- 백그라운드 서비스: Linux는 systemd 유저 서비스, macOS는 launchd 에이전트 ----------
 def systemctl_user(*args):
     return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
 
 
+def launchctl(*args):
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+
+
+def la_target(label):
+    return f"gui/{os.getuid()}/{label}"
+
+
+def la_plist(label):
+    return os.path.join(LA_DIR, label + ".plist")
+
+
+def la_loaded(label):
+    return launchctl("print", la_target(label)).returncode == 0
+
+
+def la_running(label):
+    r = launchctl("print", la_target(label))
+    return r.returncode == 0 and "state = running" in r.stdout
+
+
+def la_start(label):
+    """plist를 (다시) 올린다. 이미 올라가 있으면 내렸다가 올려서 plist 수정도 반영."""
+    launchctl("bootout", la_target(label))
+    r = launchctl("bootstrap", f"gui/{os.getuid()}", la_plist(label))
+    if r.returncode != 0:
+        die(f"launchctl로 켜지 못했습니다: {(r.stderr or r.stdout).strip()}")
+
+
+def write_plist(label, d):
+    import plistlib
+    os.makedirs(LA_DIR, exist_ok=True)
+    os.makedirs(MAC_LOG_DIR, exist_ok=True)
+    with open(la_plist(label), "wb") as f:
+        plistlib.dump(d, f)
+
+
+def watch_plist():
+    """감시 에이전트 plist 내용 (Linux의 ag-switch-watch.service에 해당)"""
+    return {
+        "Label": WATCH_LABEL,
+        "ProgramArguments": [os.path.join(HOME, ".local/bin/ag-switch"), "watch"],
+        "EnvironmentVariables": {
+            "PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "LANG": "en_US.UTF-8", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
+        "RunAtLoad": True,
+        "KeepAlive": True,          # 죽으면 다시 실행 (systemd Restart=)
+        "ThrottleInterval": 60,
+        "AbandonProcessGroup": True,   # 감시가 재시작돼도 전환 후 작업(_follow)·앱은 살려 둠
+        "StandardOutPath": WATCH_LOG,
+        "StandardErrorPath": WATCH_LOG,
+    }
+
+
+def guard_plist():
+    cache = os.path.dirname(KEYRING_MARKER)
+    script = (f'f="{KEYRING_MARKER}"; [ -e "$f" ] || exit 0; '
+              'echo "$(date "+%Y-%m-%d %H:%M:%S") removed agy keyring marker: $(cat "$f" 2>/dev/null)"; rm -f "$f"')
+    return {"Label": GUARD_LABEL, "ProgramArguments": ["/bin/sh", "-c", script],
+            "WatchPaths": [cache], "RunAtLoad": True,
+            "StandardOutPath": GUARD_LOG, "StandardErrorPath": GUARD_LOG}
+
+
+def watch_active():
+    if IS_MAC:
+        return la_running(WATCH_LABEL)
+    return systemctl_user("is-active", "ag-switch-watch").stdout.strip() == "active"
+
+
+def watch_log_hint():
+    return f"tail -f {WATCH_LOG}" if IS_MAC else "journalctl --user -u ag-switch-watch -f"
+
+
+def cmd_service(a):
+    """자동 감시 서비스 켜기/끄기/재시작 (Linux: systemctl, macOS: launchctl을 대신 실행)"""
+    if a.action == "on":
+        if IS_MAC:
+            if not os.path.exists(la_plist(WATCH_LABEL)):   # 직접 고친 plist는 덮어쓰지 않음
+                write_plist(WATCH_LABEL, watch_plist())
+            la_start(WATCH_LABEL)
+        else:
+            if not os.path.exists(os.path.join(UNIT_DST, "ag-switch-watch.service")):
+                os.makedirs(UNIT_DST, exist_ok=True)
+                shutil.copy(os.path.join(UNIT_SRC, "ag-switch-watch.service"), UNIT_DST)
+                systemctl_user("daemon-reload")
+            r = systemctl_user("enable", "--now", "ag-switch-watch")
+            if r.returncode != 0:
+                die(f"켜지 못했습니다: {r.stderr.strip()}")
+        print(f"자동 감시를 켰습니다. 기록 보기: {watch_log_hint()}")
+    elif a.action == "off":
+        if IS_MAC:
+            launchctl("bootout", la_target(WATCH_LABEL))
+        else:
+            systemctl_user("disable", "--now", "ag-switch-watch")
+        print("자동 감시를 껐습니다.")
+    elif a.action == "restart":
+        if IS_MAC:
+            if not os.path.exists(la_plist(WATCH_LABEL)):
+                die("감시 에이전트가 없습니다. 먼저 'ag-switch service on' 하세요.")
+            la_start(WATCH_LABEL)
+        else:
+            r = systemctl_user("restart", "ag-switch-watch")
+            if r.returncode != 0:
+                die(f"재시작하지 못했습니다: {r.stderr.strip()}")
+        print("자동 감시를 다시 시작했습니다.")
+    else:
+        print(f"자동 감시: {'켜짐' if watch_active() else '꺼짐'}  (ag-switch service on|off|restart)")
+        print(f"설정 파일: {la_plist(WATCH_LABEL) if IS_MAC else os.path.join(UNIT_DST, 'ag-switch-watch.service')}")
+        print(f"기록 보기: {watch_log_hint()}")
+
+
 def guard_active():
+    if IS_MAC:
+        return la_loaded(GUARD_LABEL)
     return systemctl_user("is-active", GUARD_PATH_UNIT).stdout.strip() == "active"
 
 
 def cmd_guard(a):
-    """agy의 '키링 사용 불가' 표시 파일을 생기는 즉시 지우는 systemd path 유닛을 켜고 끔"""
-    if a.action == "on":
+    """agy의 '키링 사용 불가' 표시 파일을 생기는 즉시 지우는 감시(systemd path 유닛 / launchd WatchPaths)를 켜고 끔"""
+    if IS_MAC and a.action == "on":
+        os.makedirs(os.path.dirname(KEYRING_MARKER), exist_ok=True)
+        write_plist(GUARD_LABEL, guard_plist())
+        la_start(GUARD_LABEL)
+        print("키링 지연 대비를 켰습니다. agy가 Keychain을 건너뛰는 표시 파일을 만들면 바로 지웁니다.")
+    elif IS_MAC and a.action == "off":
+        launchctl("bootout", la_target(GUARD_LABEL))
+        print("키링 지연 대비를 껐습니다.")
+    elif a.action == "on":
         os.makedirs(UNIT_DST, exist_ok=True)
         for u in GUARD_UNITS:
             src = os.path.join(UNIT_SRC, u)
@@ -530,9 +798,16 @@ def cmd_guard(a):
     else:
         print(f"키링 지연 대비(guard): {'켜짐' if guard_active() else '꺼짐'}  (켜기/끄기: ag-switch guard on|off)")
         print(f"표시 파일: {'있음 ⚠ (새 agy가 로그인을 요구함)' if os.path.exists(KEYRING_MARKER) else '없음'}")
-        log = subprocess.run(["journalctl", "--user", "-u", GUARD_UNITS[1], "-o", "short",
-                              "--no-pager", "-g", "removed agy keyring marker"],
-                             capture_output=True, text=True).stdout.strip().splitlines()
+        if IS_MAC:
+            try:
+                with open(GUARD_LOG) as f:
+                    log = f.read().splitlines()
+            except OSError:
+                log = []
+        else:
+            log = subprocess.run(["journalctl", "--user", "-u", GUARD_UNITS[1], "-o", "short",
+                                  "--no-pager", "-g", "removed agy keyring marker"],
+                                 capture_output=True, text=True).stdout.strip().splitlines()
         log = [l for l in log if "removed agy keyring marker" in l]
         if log:
             print(f"지운 기록 {len(log)}건, 최근: {log[-1]}")
@@ -569,7 +844,7 @@ def cmd_clear(a):
             die("종료되지 않은 프로세스가 있어 중단합니다.")
     resave_current(meta)
     save_meta(meta)
-    Secret.password_clear_sync(LIVE_SCHEMA, LIVE_ATTRS, None)
+    live_clear()
     for p in EXTRA_FILES:
         if os.path.exists(p):
             os.remove(p)
@@ -609,8 +884,8 @@ def cmd_login(a):
         for n, acc in meta["accounts"].items():
             if n != name and acc.get("email") == email:
                 die(f"이 계정({email})은 이미 '{n}'(으)로 저장돼 있습니다. 'ag-switch login {n}'을 쓰세요.")
-        snap = {"keyring": token, "files": {}}
-        scope = os.path.join(home, ".config/antigravity/credential-user-scope")
+        snap = {"keyring": keyring_value(token), "files": {}}
+        scope = os.path.join(home, SCOPE_REL)
         if os.path.exists(scope):
             with open(scope, "rb") as f:
                 snap["files"][EXTRA_FILES[0]] = base64.b64encode(f.read()).decode()
@@ -632,7 +907,7 @@ def cmd_remove(a):
     meta = load_meta()
     if a.name not in meta["accounts"]:
         die(f"'{a.name}' 계정이 없습니다.")
-    Secret.password_clear_sync(SNAP_SCHEMA, {"account": a.name}, None)
+    snap_clear(a.name)
     meta["order"].remove(a.name)
     del meta["accounts"][a.name]
     save_meta(meta)
@@ -817,14 +1092,14 @@ def cmd_rename(a):
             die(f"키링에 '{old}' 저장본이 없습니다. 'ag-switch login {new}'로 다시 등록하세요.")
         snap_store(new, snap)   # 새 이름으로 먼저 복사하고 확인한 뒤에 옛 것을 지운다
         if snap_load(new) != snap:
-            Secret.password_clear_sync(SNAP_SCHEMA, {"account": new}, None)
+            snap_clear(new)
             die("키링에 새 이름으로 저장하지 못했습니다. 아무것도 바꾸지 않았습니다.")
         meta["order"] = [new if n == old else n for n in meta["order"]]
         meta["accounts"] = {(new if n == old else n): v for n, v in meta["accounts"].items()}
         if meta.get("last_switch", {}).get("to") == old:
             meta["last_switch"]["to"] = new
         save_meta(meta)
-        Secret.password_clear_sync(SNAP_SCHEMA, {"account": old}, None)
+        snap_clear(old)
 
     st = load_state()
     changed = False
@@ -931,7 +1206,7 @@ def _probe_isolated(name, meta):
         os.makedirs(os.path.dirname(tok), mode=0o700)
         fd = os.open(tok, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
-            f.write(snap["keyring"])
+            f.write(token_json(snap["keyring"]))
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home,
                "LANG": os.environ.get("LANG", "C.UTF-8"), "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
         rows = read_usage(env=env, cwd=home)
@@ -939,8 +1214,8 @@ def _probe_isolated(name, meta):
         try:
             with open(tok) as f:
                 new = f.read()
-            if new != snap["keyring"] and live_email(new) == email:
-                snap["keyring"] = new
+            if new != token_json(snap["keyring"]) and live_email(new) == email:
+                snap["keyring"] = keyring_value(new)
                 snap_store(name, snap)
         except OSError:
             pass
@@ -995,7 +1270,26 @@ def cmd_usage(a):
         print_usage(probe_usage(n), n)
 
 
+def osa_str(t):
+    """AppleScript 문자열 리터럴 (줄바꿈은 linefeed로 이어 붙임)"""
+    t = t.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + t.replace("\n", '" & linefeed & "') + '"'
+
+
 def notify(title, body, action=None):
+    """알림. action을 주면 그 버튼을 눌렀는지 돌려준다(최대 1시간 기다림)."""
+    if IS_MAC:
+        if action:
+            script = (f"display dialog {osa_str(body)} with title {osa_str(title)} "
+                      f'buttons {{"나중에", {osa_str(action)}}} default button 2 giving up after 3600')
+            try:
+                r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=3700)
+            except subprocess.TimeoutExpired:
+                return False
+            return f"button returned:{action}" in r.stdout
+        subprocess.run(["osascript", "-e", f"display notification {osa_str(body)} with title {osa_str(title)}"],
+                       capture_output=True)
+        return False
     cmd = ["notify-send", "-a", "ag-switch", "-u", "critical", title, body]
     if action:
         cmd += ["-A", f"go={action}"]
@@ -1133,7 +1427,21 @@ def watch_threshold(a):
 
 
 def watch_unit_arg(opt):
-    """감시 서비스 ExecStart에 opt(예: --interval)가 직접 적혀 있으면 그 값(설정보다 우선)"""
+    """감시 서비스 ExecStart(macOS: plist ProgramArguments)에 opt(예: --interval)가
+    직접 적혀 있으면 그 값(설정보다 우선)"""
+    if IS_MAC:
+        import plistlib
+        try:
+            with open(la_plist(WATCH_LABEL), "rb") as f:
+                args = plistlib.load(f).get("ProgramArguments", [])
+        except Exception:
+            return None
+        for i, x in enumerate(args):
+            if x == opt and i + 1 < len(args):
+                return args[i + 1]
+            if x.startswith(opt + "="):
+                return x.split("=", 1)[1]
+        return None
     for d in (UNIT_DST, "/etc/systemd/user"):
         try:
             with open(os.path.join(d, "ag-switch-watch.service")) as f:
@@ -1163,9 +1471,10 @@ def cmd_interval(a):
 def warn_unit_override(opt):
     u = watch_unit_arg(opt)
     if u:
+        where = (f"{la_plist(WATCH_LABEL)}의 ProgramArguments" if IS_MAC
+                 else "'systemctl --user edit --full ag-switch-watch'")
         print(f"⚠ 감시 서비스에 '{opt} {u}'이(가) 직접 적혀 있어 그 값이 우선합니다. "
-              f"이 설정을 쓰려면 'systemctl --user edit --full ag-switch-watch'에서 {opt} 옵션을 지우고 "
-              "'systemctl --user restart ag-switch-watch' 하세요.")
+              f"이 설정을 쓰려면 {where}에서 {opt} 옵션을 지우고 'ag-switch service restart' 하세요.")
 
 
 def cmd_threshold(a):
@@ -1337,6 +1646,8 @@ def main():
     s = sp.add_parser("interval", help="자동 감시(전환) 주기 보기/바꾸기 (분)")
     s.add_argument("minutes", type=int, nargs="?", help="확인 간격(분), 1~1440. 없으면 지금 값 보기")
     s.set_defaults(f=cmd_interval)
+    s = sp.add_parser("service", help="자동 감시 켜기/끄기/재시작 (systemd/launchd)")
+    s.add_argument("action", nargs="?", choices=["on", "off", "restart"]); s.set_defaults(f=cmd_service)
     s = sp.add_parser("threshold", help="남은 한도가 몇 %% 이하일 때 전환할지 보기/바꾸기")
     s.add_argument("percent", type=lambda v: int(v.rstrip("%")), nargs="?", help="0~99. 0이면 다 썼을 때만 전환. 없으면 지금 값 보기")
     s.set_defaults(f=cmd_threshold)
