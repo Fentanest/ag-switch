@@ -17,6 +17,7 @@
   ag-switch usage         현재 계정 남은 한도 (agy usage)
   ag-switch watch         주기적으로 한도 확인, 임계값 이하이면 알림(+전환 버튼)
   ag-switch interval [분]  자동 감시(전환) 주기 보기/바꾸기 (감시 재시작 필요 없음)
+  ag-switch threshold [%]  남은 한도가 몇 % 이하일 때 전환할지 보기/바꾸기 (0이면 다 썼을 때만)
 """
 import argparse, base64, contextlib, fcntl, json, os, shutil, signal, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
@@ -31,6 +32,7 @@ META = os.path.join(DATA_DIR, "accounts.json")
 STATE = os.path.join(DATA_DIR, "watch_state.json")
 CONFIG = os.path.join(DATA_DIR, "config.json")
 DEFAULT_INTERVAL = 10   # 분
+DEFAULT_THRESHOLD = 5   # %
 # 설치 위치가 다르면 환경변수로 지정: AG_SWITCH_AGY, AG_SWITCH_APP
 AGY = os.environ.get("AG_SWITCH_AGY") or shutil.which("agy") or os.path.join(HOME, ".local/bin/agy")
 APP = os.environ.get("AG_SWITCH_APP") or "/opt/Antigravity/antigravity"
@@ -460,8 +462,9 @@ def cmd_status(a):
 
     act = subprocess.run(["systemctl", "--user", "is-active", "ag-switch-watch"],
                          capture_output=True, text=True).stdout.strip()
-    iv = watch_unit_interval() or config_interval()
-    print(f"\n자동 감시: {f'켜짐 ({iv}분마다 확인, 바꾸기: ag-switch interval 분)' if act == 'active' else '꺼짐 (켜기: systemctl --user enable --now ag-switch-watch)'}")
+    iv = watch_unit_arg("--interval") or config_interval()
+    th = watch_unit_arg("--threshold") or config_threshold()
+    print(f"\n자동 감시: {f'켜짐 ({iv}분마다 확인, 남은 한도 {th}% 이하이면 전환 / 바꾸기: ag-switch interval, threshold)' if act == 'active' else '꺼짐 (켜기: systemctl --user enable --now ag-switch-watch)'}")
     print(f"키링 지연 대비(guard): {'켜짐' if guard_active() else '꺼짐 (켜기: ag-switch guard on)'}")
     if os.path.exists(KEYRING_MARKER):
         print(f"⚠ agy가 키링을 건너뛰는 중 → 새 agy가 로그인을 요구합니다. 해결: ag-switch guard on (또는 rm {KEYRING_MARKER})")
@@ -1118,14 +1121,25 @@ def watch_interval(a):
     return a.interval if a.interval else config_interval()
 
 
-def watch_unit_interval():
-    """감시 서비스 ExecStart에 --interval이 직접 적혀 있으면 그 값(설정보다 우선)"""
+def config_threshold():
+    """'ag-switch threshold'로 저장한 전환 기준(%). 없거나 잘못됐으면 기본값"""
+    v = load_config().get("threshold")
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 99 else DEFAULT_THRESHOLD
+
+
+def watch_threshold(a):
+    """watch --threshold를 직접 줬으면 그 값, 아니면 저장된 설정(매번 다시 읽어 바로 반영)"""
+    return a.threshold if a.threshold is not None else config_threshold()
+
+
+def watch_unit_arg(opt):
+    """감시 서비스 ExecStart에 opt(예: --interval)가 직접 적혀 있으면 그 값(설정보다 우선)"""
     for d in (UNIT_DST, "/etc/systemd/user"):
         try:
             with open(os.path.join(d, "ag-switch-watch.service")) as f:
                 for line in f:
-                    if line.strip().startswith("ExecStart=") and "--interval" in line:
-                        return line.split("--interval", 1)[1].replace("=", " ").split()[0]
+                    if line.strip().startswith("ExecStart=") and opt in line:
+                        return line.split(opt, 1)[1].replace("=", " ").split()[0]
         except (OSError, IndexError):
             continue
     return None
@@ -1143,10 +1157,37 @@ def cmd_interval(a):
         c["interval"] = a.minutes
         save_config(c)
         print(f"자동 감시(전환) 주기를 {a.minutes}분으로 바꿨습니다. 실행 중인 감시에도 30초 안에 반영됩니다.")
-    u = watch_unit_interval()
+    warn_unit_override("--interval")
+
+
+def warn_unit_override(opt):
+    u = watch_unit_arg(opt)
     if u:
-        print(f"⚠ 감시 서비스에 '--interval {u}'이(가) 직접 적혀 있어 그 값이 우선합니다. "
-              "이 설정을 쓰려면 'systemctl --user edit --full ag-switch-watch'에서 --interval을 지우세요.")
+        print(f"⚠ 감시 서비스에 '{opt} {u}'이(가) 직접 적혀 있어 그 값이 우선합니다. "
+              f"이 설정을 쓰려면 'systemctl --user edit --full ag-switch-watch'에서 {opt} 옵션을 지우고 "
+              "'systemctl --user restart ag-switch-watch' 하세요.")
+
+
+def cmd_threshold(a):
+    if a.percent is None:
+        t = config_threshold()
+        print(f"자동 전환 기준: 남은 한도 {t}% 이하이면 다음 계정으로"
+              + (" (다 썼을 때만)" if t == 0 else "")
+              + ("" if "threshold" in load_config() else " (기본값)"))
+        print("바꾸기: ag-switch threshold %   (예: ag-switch threshold 0 → 0%가 됐을 때만 전환)")
+    else:
+        if not 0 <= a.percent <= 99:
+            die("기준은 0~99 사이로 적으세요.")
+        c = load_config()
+        c["threshold"] = a.percent
+        save_config(c)
+        print(f"자동 전환 기준을 남은 한도 {a.percent}% 이하로 바꿨습니다"
+              + (" (다 썼을 때만 전환)" if a.percent == 0 else "")
+              + ". 실행 중인 감시에는 다음 확인부터 반영됩니다.")
+        if a.percent == 0:
+            print(f"참고: 0%가 된 뒤 전환까지 최대 확인 주기({config_interval()}분)만큼 막힐 수 있습니다. "
+                  "줄이려면 ag-switch interval 3 처럼 주기를 짧게 하세요.")
+    warn_unit_override("--threshold")
 
 
 def watch_sleep(a):
@@ -1166,14 +1207,16 @@ def cmd_watch(a):
         a.only = ["Gemini"]
     only = [s.lower() for s in (a.only or [])]
     print(f"한도 감시 시작: {watch_interval(a)}분마다"
-          + ("" if a.interval else " ('ag-switch interval'로 변경 가능)") + f", 남은 한도 {a.threshold}% 이하이면 "
+          + ("" if a.interval else " ('ag-switch interval'로 변경 가능)") + f", 남은 한도 {watch_threshold(a)}% 이하이면 "
           + ("자동 전환" if a.auto else "알림")
-          + (f" (대상: {', '.join(a.only)})" if only else "") + ". 끄려면 Ctrl+C", flush=True)
+          + (f" (대상: {', '.join(a.only)})" if only else "")
+          + ("" if a.threshold is not None else " ('ag-switch threshold'로 변경 가능)") + ". 끄려면 Ctrl+C", flush=True)
     while True:
         try:
             meta = load_meta()
             cur = current_name(meta)
-            is_low = lambda rows: [r for r in rows if r[2] <= a.threshold
+            thr = watch_threshold(a)   # 설정이 바뀌면 다음 확인부터 반영
+            is_low = lambda rows: [r for r in rows if r[2] <= thr
                                    and (not only or any(o in r[0].lower() for o in only))]
             st = load_state()
             keepalive(meta, st, a.keepalive, cur)
@@ -1294,10 +1337,14 @@ def main():
     s = sp.add_parser("interval", help="자동 감시(전환) 주기 보기/바꾸기 (분)")
     s.add_argument("minutes", type=int, nargs="?", help="확인 간격(분), 1~1440. 없으면 지금 값 보기")
     s.set_defaults(f=cmd_interval)
+    s = sp.add_parser("threshold", help="남은 한도가 몇 %% 이하일 때 전환할지 보기/바꾸기")
+    s.add_argument("percent", type=lambda v: int(v.rstrip("%")), nargs="?", help="0~99. 0이면 다 썼을 때만 전환. 없으면 지금 값 보기")
+    s.set_defaults(f=cmd_threshold)
     s = sp.add_parser("watch")
     s.add_argument("--interval", type=int, default=None,
                    help="확인 간격(분). 안 주면 'ag-switch interval'로 저장한 값(기본 10)")
-    s.add_argument("--threshold", type=int, default=5, help="이 %% 이하이면 알림, 기본 5")
+    s.add_argument("--threshold", type=int, default=None,
+                   help="이 %% 이하이면 전환. 안 주면 'ag-switch threshold'로 저장한 값(기본 5)")
     s.add_argument("--only", action="append",
                    help="감시할 분류 (기본: Gemini). 예: --only Claude. 여러 번 지정 가능")
     s.add_argument("--all-models", action="store_true", help="분류 상관없이 어느 한도든 부족하면 전환")

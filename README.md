@@ -398,11 +398,25 @@ ag-switch interval 5      # 5분마다 확인 (1~1440분)
 설정은 `~/.local/share/ag-switch/config.json`에 저장되고, **실행 중인 감시에도 30초 안에 반영**됩니다
 (서비스 재시작 필요 없음). 아래처럼 서비스의 `ExecStart=`에 `--interval`을 직접 적었다면 그 값이 우선합니다.
 
+### 자동 전환 기준 바꾸기: `ag-switch threshold %`
+
+지금 계정의 남은 한도가 이 값 **이하**가 되면 다음 계정으로 전환합니다. 기본 5%.
+
+```bash
+ag-switch threshold       # 지금 기준 보기
+ag-switch threshold 0     # 한도를 다 썼을 때(0%)만 전환
+ag-switch threshold 10    # 10% 이하에서 전환 (0~99)
+```
+
+`interval`과 같은 `config.json`에 저장되고, 실행 중인 감시에는 **다음 확인부터 반영**됩니다(재시작 필요 없음).
+0으로 두면 0%가 된 뒤 다음 확인 때까지(최대 확인 주기만큼) 막힐 수 있으니, 필요하면 `ag-switch interval 3`처럼
+주기를 짧게 하세요. 서비스의 `ExecStart=`에 `--threshold`를 직접 적었다면 그 값이 우선합니다.
+
 ### 감시 옵션 바꾸기
 
 자동 감시는 systemd 서비스가 `ag-switch watch` 명령을 대신 실행하는 것입니다. 그래서 감시 옵션은
-**서비스 파일의 `ExecStart=` 줄(실제로 실행되는 명령)** 뒤에 붙여서 바꿉니다. (주기만 바꿀 거라면
-위의 `ag-switch interval 분`이 더 간단합니다.)
+**서비스 파일의 `ExecStart=` 줄(실제로 실행되는 명령)** 뒤에 붙여서 바꿉니다. (주기나 전환 기준만 바꿀 거라면
+위의 `ag-switch interval 분`, `ag-switch threshold %`가 더 간단합니다.)
 
 **1. 서비스 파일 열기**
 
@@ -434,7 +448,7 @@ journalctl --user -u ag-switch-watch -n 3    # 첫 줄 "한도 감시 시작: ..
 | 옵션 | 뜻 | 기본값 |
 |---|---|---|
 | `--interval 분` | 지금 계정의 한도를 확인하는 간격 (적으면 `ag-switch interval` 설정보다 우선) | `ag-switch interval` 값 (10) |
-| `--threshold 퍼센트` | 남은 한도가 이 값 이하이면 전환 | 5 |
+| `--threshold 퍼센트` | 남은 한도가 이 값 이하이면 전환 (적으면 `ag-switch threshold` 설정보다 우선) | `ag-switch threshold` 값 (5) |
 | `--only 분류` | 감시할 분류. 예: `--only Claude`. 여러 번 지정 가능 | Gemini |
 | `--all-models` | 분류 상관없이 어느 한도든 부족하면 전환 | 끔 |
 | `--recheck 분` | 한도 부족으로 빠진 계정을 다시 확인하는 간격 | 30 |
@@ -511,6 +525,7 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | `ag-switch order 이름…` / `order --show` | 화면 없이 순서 지정 (안 적은 계정은 뒤로) / 순서만 보기 |
 | `ag-switch move 이름 N` | 계정 하나를 N번째로 옮기기 |
 | `ag-switch interval [분]` | 자동 감시(전환) 주기 보기/바꾸기 (실행 중인 감시에 바로 반영) |
+| `ag-switch threshold [%]` | 남은 한도가 몇 % 이하일 때 전환할지 보기/바꾸기 (0 = 다 썼을 때만) |
 | `ag-switch watch [옵션]` | 한도 감시 (보통은 systemctl로 켬) |
 
 `use`, `next`, `clear`, `login`은 확인 질문을 건너뛰는 `-y` 옵션이 있습니다.
