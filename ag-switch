@@ -20,6 +20,7 @@
   ag-switch watch         주기적으로 한도 확인, 임계값 이하이면 알림(+전환 버튼)
   ag-switch interval [분]  자동 감시(전환) 주기 보기/바꾸기 (감시 재시작 필요 없음)
   ag-switch threshold [%]  남은 한도가 몇 % 이하일 때 전환할지 보기/바꾸기 (0이면 다 썼을 때만)
+  ag-switch holdtime [시간]  직접 전환(use/next/hold)할 때 기본 고정 시간 보기/바꾸기 (0이면 고정 안 함)
   ag-switch service [on|off|restart]  자동 감시 켜기/끄기 (Linux: systemd, macOS: launchd)
 """
 import argparse, base64, contextlib, fcntl, json, os, shutil, signal, subprocess, sys, tempfile, time
@@ -38,6 +39,8 @@ STATE = os.path.join(DATA_DIR, "watch_state.json")
 CONFIG = os.path.join(DATA_DIR, "config.json")
 DEFAULT_INTERVAL = 10   # 분
 DEFAULT_THRESHOLD = 5   # %
+DEFAULT_HOLD = 1        # 시간 (use/next/hold로 직접 바꾼 계정을 고정하는 기본 시간)
+MAX_HOLD = 720          # 시간
 # 설치 위치가 다르면 환경변수로 지정: AG_SWITCH_AGY, AG_SWITCH_APP
 AGY = os.environ.get("AG_SWITCH_AGY") or shutil.which("agy") or os.path.join(HOME, ".local/bin/agy")
 if IS_MAC:
@@ -422,7 +425,8 @@ def cmd_list(a):
         print(f"\n현재 로그인: {e or '없음'}" + (" (저장 안 됨)" if e else ""))
     h = load_hold()
     if h and h["account"] == cur:
-        print(f"\n📌 {cur} 고정 중: {fmt_reset(datetime.fromisoformat(h['until']))}까지 자동 전환 안 함 (해제: ag-switch resume)")
+        print(f"\n📌 {cur} 고정 중: {fmt_reset(datetime.fromisoformat(h['until']))}까지 자동 전환 안 함"
+              " (한도가 떨어지면 전환, 해제: ag-switch resume)")
 
 
 def paseo_ag_agents():
@@ -575,7 +579,8 @@ def set_hold(name, hours):
     until = datetime.now(timezone.utc) + timedelta(hours=hours)
     with open(HOLD, "w") as f:
         json.dump({"account": name, "until": until.isoformat()}, f)
-    print(f"📌 {name} 고정: {fmt_reset(until)}까지 자동 전환하지 않습니다 (해제: ag-switch resume)")
+    print(f"📌 {name} 고정: {fmt_reset(until)}까지 자동 전환하지 않습니다. "
+          "단 고정 중에 한도가 떨어지면 고정을 풀고 전환 (해제: ag-switch resume)")
 
 
 def clear_hold():
@@ -586,9 +591,14 @@ def clear_hold():
         return False
 
 
+def hold_hours(v):
+    """--hold 등을 직접 줬으면 그 값, 아니면 'ag-switch holdtime' 설정"""
+    return v if v is not None else config_hold()
+
+
 def cmd_use(a):
     if switch_to(a.name, a.yes, dry_run=a.dry_run):
-        set_hold(a.name, a.hold)
+        set_hold(a.name, hold_hours(a.hold))
 
 
 def cmd_next(a):
@@ -599,7 +609,7 @@ def cmd_next(a):
         n = next_name(meta)
         print(f"참고: 모든 계정이 한도 부족으로 기록돼 있어 순서대로 '{n}'(으)로 넘어갑니다.")
     if switch_to(n, a.yes, dry_run=a.dry_run):
-        set_hold(n, a.hold)
+        set_hold(n, hold_hours(a.hold))
 
 
 def cmd_status(a):
@@ -613,13 +623,15 @@ def cmd_status(a):
         print(f"현재 계정: {email + ' (저장 안 됨)' if email else '로그인 안 됨'}")
     h = load_hold()
     if h and h["account"] == cur:
-        print(f"📌 고정 중: {fmt_reset(datetime.fromisoformat(h['until']))}까지 자동 전환 안 함 (해제: ag-switch resume)")
+        print(f"📌 고정 중: {fmt_reset(datetime.fromisoformat(h['until']))}까지 자동 전환 안 함"
+              " (한도가 떨어지면 전환, 해제: ag-switch resume)")
     if not a.quick:
         print_usage(probe_usage(cur) if cur else read_usage(), cur)
 
     iv = watch_unit_arg("--interval") or config_interval()
     th = watch_unit_arg("--threshold") or config_threshold()
     print(f"\n자동 감시: {f'켜짐 ({iv}분마다 확인, 남은 한도 {th}% 이하이면 전환 / 바꾸기: ag-switch interval, threshold)' if watch_active() else '꺼짐 (켜기: ag-switch service on)'}")
+    print(f"직접 전환할 때 고정 시간: {fmt_hours(config_hold())} (바꾸기: ag-switch holdtime)")
     print(f"키링 지연 대비(guard): {'켜짐' if guard_active() else '꺼짐 (켜기: ag-switch guard on)'}")
     if os.path.exists(KEYRING_MARKER):
         print(f"⚠ agy가 키링을 건너뛰는 중 → 새 agy가 로그인을 요구합니다. 해결: ag-switch guard on (또는 rm {KEYRING_MARKER})")
@@ -818,7 +830,10 @@ def cmd_hold(a):
     cur = current_name(load_meta())
     if not cur:
         die("지금 저장된 계정으로 로그인돼 있지 않습니다.")
-    set_hold(cur, a.hours)
+    hours = hold_hours(a.hours)
+    if hours <= 0:
+        die("기본 고정 시간이 0(고정 안 함)입니다. 'ag-switch hold 시간'처럼 시간을 적으세요.")
+    set_hold(cur, hours)
 
 
 def cmd_resume(a):
@@ -1431,6 +1446,19 @@ def config_threshold():
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 99 else DEFAULT_THRESHOLD
 
 
+def config_hold():
+    """'ag-switch holdtime'으로 저장한 기본 고정 시간(시간). 없거나 잘못됐으면 기본값"""
+    v = load_config().get("hold")
+    ok = isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= MAX_HOLD
+    return v if ok else DEFAULT_HOLD
+
+
+def fmt_hours(h):
+    if h <= 0:
+        return "고정 안 함"
+    return f"{h:g}시간" if h >= 1 else f"{round(h * 60)}분"
+
+
 def watch_threshold(a):
     """watch --threshold를 직접 줬으면 그 값, 아니면 저장된 설정(매번 다시 읽어 바로 반영)"""
     return a.threshold if a.threshold is not None else config_threshold()
@@ -1509,6 +1537,22 @@ def cmd_threshold(a):
     warn_unit_override("--threshold")
 
 
+def cmd_holdtime(a):
+    if a.hours is None:
+        print(f"직접 전환(use/next/hold)할 때 고정 시간: {fmt_hours(config_hold())}"
+              + ("" if "hold" in load_config() else " (기본값)"))
+        print("바꾸기: ag-switch holdtime 시간   (예: ag-switch holdtime 3, 0.5 = 30분, 0 = 고정 안 함)")
+        print("고정 중에도 그 계정의 한도가 떨어지면 고정을 풀고 자동 전환합니다.")
+        return
+    if not 0 <= a.hours <= MAX_HOLD:
+        die(f"고정 시간은 0~{MAX_HOLD}시간 사이로 적으세요.")
+    c = load_config()
+    c["hold"] = int(a.hours) if float(a.hours).is_integer() else a.hours
+    save_config(c)
+    print(f"직접 전환할 때 고정 시간을 {fmt_hours(a.hours)}(으)로 바꿨습니다. 다음 전환부터 적용됩니다"
+          " (지금 걸린 고정은 그대로).")
+
+
 def watch_sleep(a):
     """다음 확인까지 기다린다. 기다리는 동안 주기 설정이 바뀌면 바로 반영(30초마다 다시 읽음)."""
     start = time.time()
@@ -1540,15 +1584,36 @@ def cmd_watch(a):
             st = load_state()
             keepalive(meta, st, a.keepalive, cur)
             h = load_hold()
-            if h and h["account"] == cur:
-                if st.get("hold_logged") != h["until"]:
-                    st["hold_logged"] = h["until"]
-                    save_state(st)
-                    print(f"[{now_str()}] {cur} 수동 고정 중 ({fmt_reset(datetime.fromisoformat(h['until']))}까지), 자동 전환 쉼",
-                          flush=True)
-                watch_sleep(a)
-                continue
             cur_rows = probe_usage(cur) if cur else read_usage()
+            if cur and h and h["account"] == cur:
+                if st.get("hold_logged") != h["until"]:   # 새 고정
+                    st["hold_logged"] = h["until"]
+                    st.pop("hold_low", None)
+                    print(f"[{now_str()}] {cur} 수동 고정 중 ({fmt_reset(datetime.fromisoformat(h['until']))}까지), "
+                          "한도가 떨어지면 고정을 풀고 전환", flush=True)
+                release = None
+                if cur_rows is None:
+                    if LAST_ERR == "auth":
+                        release = "로그인 만료"
+                else:
+                    low_now = bool(is_low(cur_rows))
+                    if "hold_low" not in st:
+                        # 고정할 때 이미 한도 부족이었으면 일부러 고정한 것(예: Gemini는 바닥났지만
+                        # Claude를 쓰려고) → 고정 시간 동안 유지. 남아 있었으면 떨어질 때 전환
+                        st["hold_low"] = low_now
+                        if low_now:
+                            print(f"[{now_str()}] {cur}: 고정할 때 이미 한도 부족이라 고정 시간 동안 그대로 둠",
+                                  flush=True)
+                    if low_now and not st["hold_low"]:
+                        release = "한도 부족"
+                if not release:
+                    save_state(st)
+                    watch_sleep(a)
+                    continue
+                clear_hold()
+                st.pop("hold_low", None)
+                save_state(st)
+                print(f"[{now_str()}] {cur} 고정 중이지만 {release} → 고정을 풀고 자동 전환 판단", flush=True)
             if cur_rows is None and LAST_ERR == "auth" and cur:
                 # 현재 계정 로그인이 풀림 → 알림 후 다음 계정으로
                 meta = load_meta()
@@ -1628,14 +1693,17 @@ def main():
     s = sp.add_parser("list"); s.set_defaults(f=cmd_list)
     s = sp.add_parser("use"); s.add_argument("name"); s.add_argument("-y", "--yes", action="store_true")
     s.add_argument("--dry-run", action="store_true", help="실제로 바꾸지 않고 할 일만 보여줌"); s.set_defaults(f=cmd_use)
-    s.add_argument("--hold", type=float, default=5, metavar="시간",
-                   help="전환한 계정을 이 시간 동안 고정(자동 전환 안 함). 기본 5, 0이면 고정 안 함")
+    s.add_argument("--hold", type=float, default=None, metavar="시간",
+                   help="전환한 계정을 이 시간 동안 고정(한도가 남은 동안 자동 전환 안 함). "
+                        "안 주면 'ag-switch holdtime' 값(기본 1), 0이면 고정 안 함")
     s = sp.add_parser("next"); s.add_argument("-y", "--yes", action="store_true")
     s.add_argument("--dry-run", action="store_true", help="실제로 바꾸지 않고 할 일만 보여줌"); s.set_defaults(f=cmd_next)
-    s.add_argument("--hold", type=float, default=5, metavar="시간",
-                   help="전환한 계정을 이 시간 동안 고정(자동 전환 안 함). 기본 5, 0이면 고정 안 함")
+    s.add_argument("--hold", type=float, default=None, metavar="시간",
+                   help="전환한 계정을 이 시간 동안 고정(한도가 남은 동안 자동 전환 안 함). "
+                        "안 주면 'ag-switch holdtime' 값(기본 1), 0이면 고정 안 함")
     s = sp.add_parser("hold", help="지금 계정을 고정(자동 전환 멈춤)")
-    s.add_argument("hours", type=float, nargs="?", default=5, help="고정할 시간, 기본 5"); s.set_defaults(f=cmd_hold)
+    s.add_argument("hours", type=float, nargs="?", default=None,
+                   help="고정할 시간. 안 주면 'ag-switch holdtime' 값(기본 1)"); s.set_defaults(f=cmd_hold)
     s = sp.add_parser("resume", help="고정 해제"); s.set_defaults(f=cmd_resume)
     s = sp.add_parser("guard", help="agy가 키링 지연 뒤 로그인을 요구하는 문제 대비 (on/off, 인자 없으면 상태)")
     s.add_argument("action", nargs="?", choices=["on", "off"]); s.set_defaults(f=cmd_guard)
@@ -1661,6 +1729,9 @@ def main():
     s = sp.add_parser("threshold", help="남은 한도가 몇 %% 이하일 때 전환할지 보기/바꾸기")
     s.add_argument("percent", type=lambda v: int(v.rstrip("%")), nargs="?", help="0~99. 0이면 다 썼을 때만 전환. 없으면 지금 값 보기")
     s.set_defaults(f=cmd_threshold)
+    s = sp.add_parser("holdtime", help="직접 전환(use/next/hold)할 때 기본 고정 시간 보기/바꾸기 (시간)")
+    s.add_argument("hours", type=float, nargs="?", help=f"0~{MAX_HOLD}시간 (0.5 = 30분, 0 = 고정 안 함). 없으면 지금 값 보기")
+    s.set_defaults(f=cmd_holdtime)
     s = sp.add_parser("watch")
     s.add_argument("--interval", type=int, default=None,
                    help="확인 간격(분). 안 주면 'ag-switch interval'로 저장한 값(기본 10)")

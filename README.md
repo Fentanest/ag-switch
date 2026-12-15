@@ -299,7 +299,7 @@ ag-switch rename 폴드1 업무용
 
 ```bash
 ag-switch next              # 전환 순서상 다음 계정으로 (한도 부족으로 기록된 계정은 건너뜀)
-ag-switch use 폴드1          # 특정 계정으로 (직접 바꾸면 5시간 고정, 아래 참고)
+ag-switch use 폴드1          # 특정 계정으로 (직접 바꾸면 1시간 고정, 아래 참고)
 ag-switch next --dry-run    # 실제로 바꾸지 않고 무엇을 할지만 보기
 ```
 
@@ -314,24 +314,37 @@ ag-switch next --dry-run    # 실제로 바꾸지 않고 무엇을 할지만 보
 
 ### 직접 바꾼 계정은 고정됩니다
 
-`use`나 `next`로 **직접** 바꾸면 그 계정을 **5시간 동안 고정**합니다. 그동안은 자동 감시가 다른 계정으로 바꾸지 않습니다.
+`use`나 `next`로 **직접** 바꾸면 그 계정을 **1시간 동안 고정**합니다. 그동안은 자동 감시가 다른 계정으로 바꾸지 않습니다.
+기본 고정 시간은 `ag-switch holdtime 시간`으로 바꿀 수 있습니다(아래 참고).
 
 예를 들어 Gemini는 바닥났지만 Claude는 남은 계정으로 바꿔 Claude를 쓰는 경우, 고정이 없으면 감시가
 "Gemini 한도 부족"으로 보고 Gemini가 남은 다른 계정으로 바꿔 버립니다.
 
 ```bash
-ag-switch use 폴드2               # 바꾸고 5시간 고정
+ag-switch use 폴드2               # 바꾸고 기본 시간(1시간) 고정
 ag-switch use 폴드2 --hold 24     # 24시간 고정
 ag-switch use 폴드2 --hold 0      # 고정하지 않음 (감시가 알아서 판단)
-ag-switch hold 3                  # 지금 계정을 3시간 고정
+ag-switch hold 3                  # 지금 계정을 3시간 고정 (시간을 안 적으면 기본 시간)
 ag-switch resume                  # 고정 풀기 (바로 자동 전환 재개)
 ```
 
 ```
-📌 폴드2 고정 중: 12/04 03:10까지 자동 전환 안 함 (해제: ag-switch resume)
+📌 폴드2 고정 중: 12/04 03:10까지 자동 전환 안 함 (한도가 떨어지면 전환, 해제: ag-switch resume)
 ```
 
-- 고정 상태는 `ag-switch list` 맨 아래에 표시됩니다.
+**고정 중에도 한도가 떨어지면 자동 전환합니다.** 감시는 고정 중에도 지금 계정의 한도를 계속 확인합니다.
+
+- 고정할 때 한도가 **남아 있었는데** 고정 중에 전환 기준(`threshold`) 이하로 떨어지면, 고정을 풀고 평소처럼 다음 계정으로 바꿉니다.
+- 고정할 때 이미 한도가 **부족했다면**(위 예시처럼 Gemini가 바닥난 계정을 Claude를 쓰려고 고른 경우) 일부러 고정한 것으로 보고, 고정 시간 동안은 바꾸지 않습니다.
+- 고정 중에 그 계정의 로그인이 풀리면 고정을 풀고 다음 계정으로 바꿉니다.
+
+```
+[2026-12-15 16:50] 폴드2 수동 고정 중 (12/15 17:50까지), 한도가 떨어지면 고정을 풀고 전환
+[2026-12-15 17:20] 폴드2 고정 중이지만 한도 부족 → 고정을 풀고 자동 전환 판단
+[2026-12-15 17:20] 자동 전환 폴드2 → 울트라
+```
+
+- 고정 상태는 `ag-switch list` 맨 아래와 `ag-switch status`에 표시됩니다.
 - 고정 중에도 하루 한 번 계정 깨우기와 로그인 만료 확인은 계속합니다.
 - 고정 시간이 지나면 저절로 풀리고 감시가 다시 판단합니다.
 
@@ -455,11 +468,25 @@ ag-switch threshold 10    # 10% 이하에서 전환 (0~99)
 0으로 두면 0%가 된 뒤 다음 확인 때까지(최대 확인 주기만큼) 막힐 수 있으니, 필요하면 `ag-switch interval 3`처럼
 주기를 짧게 하세요. 서비스 설정에 `--threshold`를 직접 적었다면 그 값이 우선합니다.
 
+### 직접 전환할 때 고정 시간 바꾸기: `ag-switch holdtime 시간`
+
+`use`, `next`로 직접 바꾸거나 `hold`를 시간 없이 실행할 때 쓰는 기본 고정 시간입니다. 기본 1시간.
+
+```bash
+ag-switch holdtime        # 지금 값 보기
+ag-switch holdtime 3      # 3시간 고정
+ag-switch holdtime 0.5    # 30분 고정
+ag-switch holdtime 0      # 직접 바꿔도 고정하지 않음 (감시가 바로 판단)
+```
+
+`interval`, `threshold`와 같은 `config.json`에 저장되고 **다음 전환부터** 적용됩니다(지금 걸린 고정은 그대로).
+한 번만 다르게 하려면 `ag-switch use 이름 --hold 시간`처럼 직접 적으면 그 값이 우선합니다.
+
 ### 감시 옵션 바꾸기
 
 자동 감시는 systemd(macOS는 launchd)가 `ag-switch watch` 명령을 대신 실행하는 것입니다. 그래서 감시 옵션은
-**서비스 설정에 적힌 실행 명령** 뒤에 붙여서 바꿉니다. (주기나 전환 기준만 바꿀 거라면
-위의 `ag-switch interval 분`, `ag-switch threshold %`가 더 간단합니다.)
+**서비스 설정에 적힌 실행 명령** 뒤에 붙여서 바꿉니다. (주기, 전환 기준, 고정 시간만 바꿀 거라면
+위의 `ag-switch interval 분`, `ag-switch threshold %`, `ag-switch holdtime 시간`이 더 간단합니다.)
 
 #### 리눅스
 
@@ -576,10 +603,10 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | `ag-switch usage` | 지금 계정의 남은 한도와 리셋 시각 |
 | `ag-switch usage --all` | 저장한 계정 전부의 남은 한도 |
 | `ag-switch next` | 다음 계정으로 전환 (한도 부족 기록이 있는 계정은 건너뜀, `use`처럼 고정) |
-| `ag-switch hold [시간]` | 지금 계정을 고정해 자동 전환 멈춤 (기본 5시간) |
+| `ag-switch hold [시간]` | 지금 계정을 고정해 자동 전환 멈춤 (기본 `holdtime` 값, 고정 중에도 한도가 떨어지면 전환) |
 | `ag-switch resume` | 고정 풀기 |
 | `ag-switch guard [on\|off]` | agy가 키링 지연 뒤 로그인을 요구하는 문제 대비 켜기/끄기 (인자 없으면 상태) |
-| `ag-switch use 이름` | 특정 계정으로 전환 (5시간 고정, `--hold 시간`으로 조절, `--hold 0`은 고정 안 함) |
+| `ag-switch use 이름` | 특정 계정으로 전환 (`holdtime` 값만큼 고정, 기본 1시간. `--hold 시간`으로 조절, `--hold 0`은 고정 안 함) |
 | `ag-switch next --dry-run` / `use 이름 --dry-run` | 바꾸지 않고 할 일만 보기 |
 | `ag-switch login 이름` | 격리 환경에서 그 계정으로 로그인해 저장 (새 계정 추가 / 만료된 계정 다시 로그인) |
 | `ag-switch save 이름` | 지금 로그인된 계정을 저장 (같은 이름이면 갱신) |
@@ -592,6 +619,7 @@ systemctl --user set-property gnome-keyring-daemon.service MemorySwapMax=0   # �
 | `ag-switch interval [분]` | 자동 감시(전환) 주기 보기/바꾸기 (실행 중인 감시에 바로 반영) |
 | `ag-switch service [on\|off\|restart]` | 자동 감시 켜기/끄기/재시작 (리눅스 systemd, macOS launchd) |
 | `ag-switch threshold [%]` | 남은 한도가 몇 % 이하일 때 전환할지 보기/바꾸기 (0 = 다 썼을 때만) |
+| `ag-switch holdtime [시간]` | 직접 전환(`use`/`next`/`hold`)할 때 기본 고정 시간 보기/바꾸기 (기본 1, 0 = 고정 안 함) |
 | `ag-switch watch [옵션]` | 한도 감시 (보통은 `ag-switch service on`으로 백그라운드에서 켬) |
 
 `use`, `next`, `clear`, `login`은 확인 질문을 건너뛰는 `-y` 옵션이 있습니다.
